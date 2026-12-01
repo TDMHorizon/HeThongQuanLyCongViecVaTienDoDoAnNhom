@@ -30,13 +30,32 @@ function formatTimeOnly(isoStr) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function formatCountdown(totalSec) {
+  const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function getStoredAutoSync(userId, isLecturer) {
+  try {
+    const raw = window.localStorage.getItem(`dacs_gh_autosync_${userId || (isLecturer ? 'gv' : 'sv')}`);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+  } catch {}
+  return Boolean(isLecturer);
+}
+
 export default function GitHubDashboardView() {
-  const { activeProjectId, teamMembers, reload } = useProject();
+  const { activeProjectId, teamMembers, isLecturer, currentUserId, reload } = useProject();
 
   const [ghState, setGhState] = useState(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState('');
+  const [syncNotice, setSyncNotice] = useState(null);
+  const [cooldownSec, setCooldownSec] = useState(0);
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState(() => getStoredAutoSync(currentUserId, isLecturer));
 
   // Form kết nối / cấu hình
   const [showConfigPanel, setShowConfigPanel] = useState(false);
@@ -48,12 +67,46 @@ export default function GitHubDashboardView() {
   const [memberFilter, setMemberFilter] = useState('all'); // 'all' | 'unmapped' | userId
   const [searchQuery, setSearchQuery] = useState('');
 
+  // Cập nhật mặc định theo vai trò khi đổi tài khoản (GV: BẬT, SV: TẮT trừ khi tự bật)
+  useEffect(() => {
+    setAutoSyncEnabled(getStoredAutoSync(currentUserId, isLecturer));
+  }, [currentUserId, isLecturer]);
+
+  // Đếm ngược thời gian chờ làm mới (5 phút)
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldownSec(prev => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSec > 0]);
+
+  const handleToggleAutoSync = (checked) => {
+    setAutoSyncEnabled(checked);
+    try {
+      window.localStorage.setItem(`dacs_gh_autosync_${currentUserId || (isLecturer ? 'gv' : 'sv')}`, checked ? '1' : '0');
+    } catch {}
+  };
+
+  const applySyncMeta = useCallback((data) => {
+    const meta = data?.syncMeta || null;
+    const rem = meta?.remainingSeconds ?? data?.config?.cooldown_remaining_seconds ?? 0;
+    setCooldownSec(rem);
+    if (meta && meta.message && ['cooldown', 'not_modified', 'synced'].includes(meta.status)) {
+      setSyncNotice(meta);
+    } else if (meta?.status === 'cache') {
+      setSyncNotice(null);
+    }
+  }, []);
+
   const loadGithubDashboard = useCallback(async () => {
     try {
       setLoading(true);
       setError('');
-      const data = await apiService.getGithubDashboard(activeProjectId);
+      const shouldAutoSync = getStoredAutoSync(currentUserId, isLecturer);
+      const data = await apiService.getGithubDashboard(activeProjectId, shouldAutoSync);
       setGhState(data);
+      applySyncMeta(data);
       if (data?.config) {
         setRepoUrlInput(data.config.repo_url || '');
         setMappingDraft(data.config.member_mapping || {});
@@ -67,7 +120,7 @@ export default function GitHubDashboardView() {
     } finally {
       setLoading(false);
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, currentUserId, isLecturer, applySyncMeta]);
 
   useEffect(() => {
     loadGithubDashboard();
@@ -89,6 +142,7 @@ export default function GitHubDashboardView() {
         memberMapping: mappingDraft
       });
       setGhState(data);
+      applySyncMeta(data);
       setTokenInput('');
       setShowConfigPanel(false);
       await reload();
@@ -99,13 +153,16 @@ export default function GitHubDashboardView() {
     }
   };
 
-  const handleSyncNow = async () => {
+  const handleSyncNow = async (force = false) => {
     try {
       setSyncing(true);
       setError('');
-      const data = await apiService.syncGithub(activeProjectId);
+      const data = await apiService.syncGithub(activeProjectId, force);
       setGhState(data);
-      await reload();
+      applySyncMeta(data);
+      if (data?.syncMeta?.status === 'synced') {
+        await reload();
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -251,13 +308,45 @@ export default function GitHubDashboardView() {
 
         {ghState?.connected && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <label
+              title={isLecturer
+                ? 'Mặc định BẬT với Giảng viên: tự kiểm tra cập nhật khi mở tab GitHub (giới hạn mỗi 5 phút).'
+                : 'Mặc định TẮT với Sinh viên để tiết kiệm GitHub API; bật nếu muốn tự kiểm tra mỗi lần mở.'}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                color: autoSyncEnabled ? '#1d4ed8' : 'var(--text-muted)',
+                background: autoSyncEnabled ? '#eff6ff' : 'var(--surface)',
+                border: autoSyncEnabled ? '1px solid #bfdbfe' : '1px solid var(--border)',
+                padding: '5px 10px',
+                borderRadius: '8px',
+                cursor: 'pointer'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={autoSyncEnabled}
+                onChange={e => handleToggleAutoSync(e.target.checked)}
+                style={{ accentColor: '#2563eb' }}
+              />
+              <span>Tự làm mới khi mở</span>
+            </label>
+
             <button
               className="btn btn-primary btn-sm"
-              onClick={handleSyncNow}
+              onClick={() => handleSyncNow(false)}
               disabled={syncing}
               style={{ background: '#18181b', borderColor: '#18181b', fontWeight: 700 }}
+              title={cooldownSec > 0
+                ? `Đang trong thời gian chờ 5 phút (còn ${formatCountdown(cooldownSec)})`
+                : 'Kiểm tra & đồng bộ commit mới nhất từ GitHub'}
             >
-              {syncing ? '⏳ Đang đồng bộ...' : '🔄 Đồng bộ GitHub'}
+              {syncing
+                ? '⏳ Đang đồng bộ...'
+                : (cooldownSec > 0 ? `🔄 Làm mới (${formatCountdown(cooldownSec)})` : '🔄 Làm mới')}
             </button>
             <button
               className="btn btn-outline btn-sm"
@@ -269,6 +358,56 @@ export default function GitHubDashboardView() {
           </div>
         )}
       </div>
+
+      {/* Cảnh báo nhỏ khi đang trong Cooldown 5 phút hoặc thông báo kết quả đồng bộ */}
+      {syncNotice && (
+        <div
+          style={{
+            background: syncNotice.status === 'cooldown' ? '#fffbeb' : '#eff6ff',
+            border: syncNotice.status === 'cooldown' ? '1px solid #fde68a' : '1px solid #bfdbfe',
+            color: syncNotice.status === 'cooldown' ? '#92400e' : '#1e40af',
+            padding: '9px 14px',
+            borderRadius: '8px',
+            fontSize: '12.5px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '10px'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+            <span style={{ fontWeight: 600 }}>
+              {syncNotice.status === 'cooldown'
+                ? (cooldownSec > 0
+                    ? `⏳ Giới hạn làm mới 5 phút/lần để tiết kiệm GitHub API (còn ${formatCountdown(cooldownSec)}).`
+                    : '✅ Đã hết thời gian chờ 5 phút, bạn có thể làm mới ngay.')
+                : `ℹ️ ${syncNotice.message}`}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            {syncNotice.status === 'cooldown' && (
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={syncing}
+                onClick={() => handleSyncNow(true)}
+                style={{ fontSize: '11.5px', fontWeight: 700, padding: '3px 9px', borderColor: '#f59e0b', color: '#b45309', background: '#ffffff' }}
+              >
+                ⚡ Bắt buộc làm mới ngay
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: 'inherit', fontWeight: 700, fontSize: '13px', padding: '0 4px' }}
+              title="Đóng thông báo"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Thông báo lỗi hoặc cảnh báo đồng bộ */}
       {(error || ghState?.syncWarning) && (

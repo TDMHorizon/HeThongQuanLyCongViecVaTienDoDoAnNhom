@@ -238,13 +238,46 @@ function ensureClassroomTopicsSeeded() {
       hoc_ky TEXT NOT NULL,
       ma_giang_vien TEXT NOT NULL,
       mo_ta TEXT,
+      so_buoi_da_hoc INTEGER NOT NULL DEFAULT 0,
+      tong_so_buoi INTEGER NOT NULL DEFAULT 15,
+      si_so_du_kien INTEGER NOT NULL DEFAULT 0,
       thoi_gian_tao TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
 
+  // Nâng cấp an toàn cho CSDL đã khởi tạo từ trước
+  const classCols = db.prepare(`PRAGMA table_info(lop_mon_hoc)`).all().map(c => c.name);
+  let migratedSessionCols = false;
+  if (!classCols.includes('so_buoi_da_hoc')) {
+    db.exec(`ALTER TABLE lop_mon_hoc ADD COLUMN so_buoi_da_hoc INTEGER NOT NULL DEFAULT 0`);
+    migratedSessionCols = true;
+  }
+  if (!classCols.includes('tong_so_buoi')) {
+    db.exec(`ALTER TABLE lop_mon_hoc ADD COLUMN tong_so_buoi INTEGER NOT NULL DEFAULT 15`);
+  }
+  if (!classCols.includes('si_so_du_kien')) {
+    db.exec(`ALTER TABLE lop_mon_hoc ADD COLUMN si_so_du_kien INTEGER NOT NULL DEFAULT 0`);
+  }
+
+  // Hai bảng phụ trợ tách dữ liệu Sinh viên & Đề tài theo từng Lớp (bảo toàn 100% 9 bảng BCNF)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS thanh_vien_lop (
+      ma_lop TEXT NOT NULL,
+      ma_nguoi_dung TEXT NOT NULL,
+      thoi_gian_tham_gia TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (ma_lop, ma_nguoi_dung)
+    );
+
+    CREATE TABLE IF NOT EXISTS do_an_lop (
+      ma_do_an TEXT PRIMARY KEY,
+      ma_lop TEXT NOT NULL
+    );
+  `);
+
   const insertClass = db.prepare(`
-    INSERT OR IGNORE INTO lop_mon_hoc (ma_lop, ten_lop, ten_mon_hoc, hoc_ky, ma_giang_vien, mo_ta)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT OR IGNORE INTO lop_mon_hoc (
+      ma_lop, ten_lop, ten_mon_hoc, hoc_ky, ma_giang_vien, mo_ta, so_buoi_da_hoc, tong_so_buoi, si_so_du_kien
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   insertClass.run(
     '21DTHC5',
@@ -252,7 +285,10 @@ function ensureClassroomTopicsSeeded() {
     'Công nghệ phần mềm',
     'Học kỳ 1 • 2026',
     'u-gv-01',
-    'Lớp học phần chính thức của Giảng viên phụ trách môn học (GVPTMH) ThS. Bùi Phú Khuyên'
+    'Lớp học phần chính thức của Giảng viên phụ trách môn học (GVPTMH) ThS. Bùi Phú Khuyên',
+    6,
+    15,
+    5
   );
   insertClass.run(
     '22DTHE9',
@@ -260,8 +296,95 @@ function ensureClassroomTopicsSeeded() {
     'Công nghệ phần mềm',
     'Học kỳ 1 • 2026',
     'u-gv-01',
-    'Lớp học phần bổ trợ phân công thực hành đồ án'
+    'Lớp học phần bổ trợ phân công thực hành đồ án',
+    4,
+    15,
+    4
   );
+
+  if (migratedSessionCols) {
+    db.prepare(`UPDATE lop_mon_hoc SET so_buoi_da_hoc = 6, tong_so_buoi = 15, si_so_du_kien = 5 WHERE ma_lop = '21DTHC5' AND so_buoi_da_hoc = 0`).run();
+    db.prepare(`UPDATE lop_mon_hoc SET so_buoi_da_hoc = 4, tong_so_buoi = 15, si_so_du_kien = 4 WHERE ma_lop = '22DTHE9' AND so_buoi_da_hoc = 0`).run();
+  }
+
+  // Nạp sinh viên cho lớp 22DTHE9 để khi bấm vào từng ô lớp thấy dữ liệu riêng
+  insertUserIgnore.run('u-sv-06', '2280602011@gmail.com', '$2b$10$hashed_khang_pass', 'Võ Minh Khang', 'sinhvien', 1);
+  insertUserIgnore.run('u-sv-07', '2280602145@gmail.com', '$2b$10$hashed_anh_pass', 'Huỳnh Ngọc Anh', 'sinhvien', 1);
+  insertUserIgnore.run('u-sv-08', '2280602309@gmail.com', '$2b$10$hashed_bao_pass', 'Bùi Gia Bảo', 'sinhvien', 1);
+  insertUserIgnore.run('u-sv-09', '2280602488@gmail.com', '$2b$10$hashed_vy_pass', 'Đặng Thảo Vy', 'sinhvien', 1);
+
+  const insertClassMember = db.prepare(`
+    INSERT OR IGNORE INTO thanh_vien_lop (ma_lop, ma_nguoi_dung) VALUES (?, ?)
+  `);
+  ['u-sv-01', 'u-sv-02', 'u-sv-03', 'u-sv-04', 'u-sv-05'].forEach(uid => insertClassMember.run('21DTHC5', uid));
+  ['u-sv-06', 'u-sv-07', 'u-sv-08', 'u-sv-09'].forEach(uid => insertClassMember.run('22DTHE9', uid));
+
+  // Nạp 3 đề tài mẫu riêng cho lớp 22DTHE9
+  insertProjectIgnore.run(
+    'da-22e9-01',
+    'Ứng dụng đặt lịch khám bệnh trực tuyến và quản lý hồ sơ y tế',
+    'mon_hoc',
+    'Môn: Công nghệ phần mềm • Lớp 22DTHE9',
+    '[NHÓM 2-3 SV] Xây dựng hệ thống đặt lịch hẹn phòng khám, phân luồng bác sĩ và theo dõi lịch sử khám bệnh cho bệnh nhân.',
+    50.0,
+    'dang_thuc_hien',
+    'u-gv-01'
+  );
+  db.prepare(`INSERT OR IGNORE INTO nhom (ma_nhom, ma_do_an, ten_nhom) VALUES (?, ?, ?)`).run(
+    'nhom-22e9-01', 'da-22e9-01', 'Nhóm 01 - 22DTHE9'
+  );
+  db.prepare(`INSERT OR IGNORE INTO thanh_vien_nhom (ma_thanh_vien_nhom, ma_nhom, ma_nguoi_dung, vai_tro_trong_nhom) VALUES (?, ?, ?, ?)`).run(
+    'tvn-22e9-01', 'nhom-22e9-01', 'u-sv-06', 'nhom_truong'
+  );
+  db.prepare(`INSERT OR IGNORE INTO thanh_vien_nhom (ma_thanh_vien_nhom, ma_nhom, ma_nguoi_dung, vai_tro_trong_nhom) VALUES (?, ?, ?, ?)`).run(
+    'tvn-22e9-02', 'nhom-22e9-01', 'u-sv-07', 'thanh_vien'
+  );
+  insertMsIgnore.run('moc-22e9-01', 'da-22e9-01', 'Mốc 1: Khảo sát quy trình đặt lịch phòng khám', '2026-10-12', 'hoan_thanh', 'Hoàn thành đặc tả Use Case và mô hình dữ liệu.');
+  insertMsIgnore.run('moc-22e9-02', 'da-22e9-01', 'Mốc 2: Lập trình module đặt lịch & thanh toán', '2026-11-05', 'chua_hoan_thanh', 'Xây dựng API đặt lịch khám theo khung giờ bác sĩ.');
+  insertTaskIgnore.run('cv-22e9-01', 'da-22e9-01', 'moc-22e9-01', 'Đặc tả luồng đặt lịch và hủy lịch khám bệnh', 'Hoàn thiện biểu đồ tuần tự và bảng phân quyền.', 'hoan_thanh', 100.0, 1, '2026-10-10', 'u-sv-06', 'u-gv-01', 'u-gv-01');
+  insertTaskIgnore.run('cv-22e9-02', 'da-22e9-01', 'moc-22e9-02', 'Thiết kế giao diện chọn bác sĩ và khung giờ khám', 'Hoàn thiện màn hình đặt lịch responsive.', 'dang_lam', 50.0, 0, '2026-10-28', 'u-sv-07', 'u-sv-06', null);
+  insertTaskIgnore.run('cv-22e9-03', 'da-22e9-01', 'moc-22e9-02', 'Viết API quản lý lịch trực bác sĩ', 'Kiểm thử trùng lịch hẹn.', 'can_lam', 0.0, 0, '2026-11-03', 'u-sv-06', 'u-sv-06', null);
+
+  insertProjectIgnore.run(
+    'da-22e9-02',
+    'Hệ thống quản lý kho hàng và đơn hàng thương mại điện tử',
+    'mon_hoc',
+    'Môn: Công nghệ phần mềm • Lớp 22DTHE9',
+    '[NHÓM 2-3 SV] Quản lý nhập xuất tồn kho, cảnh báo hàng tồn tối thiểu và đồng bộ trạng thái vận đơn.',
+    0.0,
+    'dang_thuc_hien',
+    'u-gv-01'
+  );
+  insertMsIgnore.run('moc-22e9-21', 'da-22e9-02', 'Mốc 1: Phân tích nghiệp vụ kho & thiết kế BCNF', '2026-10-15', 'chua_hoan_thanh', 'Xác định quy trình nhập xuất tồn và kiểm kê.');
+  insertMsIgnore.run('moc-22e9-22', 'da-22e9-02', 'Mốc 2: Xây dựng giao diện và API quản lý đơn hàng', '2026-11-10', 'chua_hoan_thanh', 'Hoàn thiện module tạo phiếu nhập/xuất và báo cáo.');
+
+  insertProjectIgnore.run(
+    'da-22e9-03',
+    'Công cụ theo dõi chi tiêu và lập ngân sách cá nhân',
+    'mon_hoc',
+    'Môn: Công nghệ phần mềm • Lớp 22DTHE9',
+    '[CÁ NHÂN 1 SV] Ứng dụng ghi chép thu chi hằng ngày, phân loại danh mục và cảnh báo vượt ngân sách tháng.',
+    0.0,
+    'dang_thuc_hien',
+    'u-gv-01'
+  );
+  insertMsIgnore.run('moc-22e9-31', 'da-22e9-03', 'Mốc 1: Thiết kế cấu trúc ví, giao dịch và hạn mức', '2026-10-18', 'chua_hoan_thanh', 'Hoàn thiện mô hình dữ liệu thu chi cá nhân.');
+
+  // Gắn ánh xạ đề tài - lớp cho dữ liệu mẫu và mọi đề tài chưa được gán lớp
+  const insertTopicClass = db.prepare(`INSERT OR IGNORE INTO do_an_lop (ma_do_an, ma_lop) VALUES (?, ?)`);
+  ['da-dacs-01', 'da-solo-01', 'da-open-01', 'da-open-02'].forEach(pid => insertTopicClass.run(pid, '21DTHC5'));
+  ['da-22e9-01', 'da-22e9-02', 'da-22e9-03'].forEach(pid => insertTopicClass.run(pid, '22DTHE9'));
+
+  const unmappedProjects = db.prepare(`
+    SELECT d.ma_do_an, d.ten_mon_hoc FROM do_an d
+    LEFT JOIN do_an_lop dl ON d.ma_do_an = dl.ma_do_an
+    WHERE dl.ma_do_an IS NULL
+  `).all();
+  const allClassCodes = db.prepare(`SELECT ma_lop FROM lop_mon_hoc`).all().map(c => c.ma_lop);
+  unmappedProjects.forEach(p => {
+    const matchedCode = allClassCodes.find(code => (p.ten_mon_hoc || '').toUpperCase().includes(code.toUpperCase()));
+    insertTopicClass.run(p.ma_do_an, matchedCode || '21DTHC5');
+  });
 
   // Bảng bổ trợ Kết nối GitHub Dashboard (giữ nguyên 9 bảng lõi chuẩn BCNF)
   db.exec(`

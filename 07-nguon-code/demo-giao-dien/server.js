@@ -6,7 +6,7 @@ import { getDb } from './src/db/initDb.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = 4173;
+const PORT = Number(process.env.PORT) || 4173;
 
 const db = getDb();
 
@@ -113,6 +113,46 @@ function parseTopicMeta(noiDung = '') {
   };
 }
 
+// Helper lấy danh sách Lớp môn học kèm thống kê sĩ số, đề tài, nhóm và số buổi
+function getEnrichedClasses(targetClassCode = null) {
+  const rows = targetClassCode
+    ? db.prepare(`SELECT * FROM lop_mon_hoc WHERE ma_lop = ?`).all(targetClassCode)
+    : db.prepare(`SELECT * FROM lop_mon_hoc ORDER BY thoi_gian_tao ASC, ma_lop ASC`).all();
+
+  const countStudentsStmt = db.prepare(`SELECT COUNT(*) as cnt FROM thanh_vien_lop WHERE ma_lop = ?`);
+  const topicStatsStmt = db.prepare(`
+    SELECT
+      COUNT(d.ma_do_an) as so_de_tai,
+      COUNT(n.ma_nhom) as so_nhom_dang_lam,
+      AVG(CASE WHEN n.ma_nhom IS NOT NULL THEN d.tien_do_tong ELSE NULL END) as tien_do_tb
+    FROM do_an_lop dl
+    JOIN do_an d ON dl.ma_do_an = d.ma_do_an
+    LEFT JOIN nhom n ON d.ma_do_an = n.ma_do_an
+    WHERE dl.ma_lop = ?
+  `);
+
+  return rows.map(c => {
+    const svRow = countStudentsStmt.get(c.ma_lop);
+    const tRow = topicStatsStmt.get(c.ma_lop);
+    const soSinhVien = svRow?.cnt || 0;
+    const siSoDuKien = Number(c.si_so_du_kien) || 0;
+    const tongBuoi = Math.max(1, Number(c.tong_so_buoi) || 15);
+    const daHoc = Math.max(0, Math.min(tongBuoi, Number(c.so_buoi_da_hoc) || 0));
+
+    return {
+      ...c,
+      so_sinh_vien: soSinhVien,
+      si_so_du_kien: siSoDuKien,
+      so_luong_hoc_sinh: soSinhVien > 0 ? soSinhVien : siSoDuKien,
+      so_buoi_da_hoc: daHoc,
+      tong_so_buoi: tongBuoi,
+      so_de_tai: tRow?.so_de_tai || 0,
+      so_nhom_dang_lam: tRow?.so_nhom_dang_lam || 0,
+      tien_do_tb: tRow?.tien_do_tb !== null && tRow?.tien_do_tb !== undefined ? Math.round(tRow.tien_do_tb) : 0
+    };
+  });
+}
+
 // Helper to parse JSON body
 function parseBody(req) {
   return new Promise((resolve, reject) => {
@@ -152,7 +192,7 @@ const server = http.createServer(async (req, res) => {
   // 0. GET & POST /api/classes (Quản lý Lớp môn học của GVPTMH)
   if (pathname === 'api/classes' || pathname === '/api/classes') {
     if (method === 'GET') {
-      const classes = db.prepare(`SELECT * FROM lop_mon_hoc ORDER BY ma_lop ASC`).all();
+      const classes = getEnrichedClasses();
       return sendJson(res, 200, classes);
     }
     if (method === 'POST') {
@@ -162,9 +202,15 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'Vui lòng nhập mã lớp học phần (vd: 21DTHC6)' });
         }
         const classCode = data.ma_lop.trim().toUpperCase();
+        const tongBuoi = Math.max(1, parseInt(data.tong_so_buoi, 10) || 15);
+        const daHoc = Math.max(0, Math.min(tongBuoi, parseInt(data.so_buoi_da_hoc, 10) || 0));
+        const siSoDuKien = Math.max(0, parseInt(data.si_so_du_kien, 10) || 0);
+
         const insertClass = db.prepare(`
-          INSERT INTO lop_mon_hoc (ma_lop, ten_lop, ten_mon_hoc, hoc_ky, ma_giang_vien, mo_ta)
-          VALUES (?, ?, ?, ?, ?, ?)
+          INSERT INTO lop_mon_hoc (
+            ma_lop, ten_lop, ten_mon_hoc, hoc_ky, ma_giang_vien, mo_ta,
+            so_buoi_da_hoc, tong_so_buoi, si_so_du_kien
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
         insertClass.run(
           classCode,
@@ -172,13 +218,129 @@ const server = http.createServer(async (req, res) => {
           data.ten_mon_hoc?.trim() || 'Công nghệ phần mềm',
           data.hoc_ky?.trim() || 'Học kỳ 1 • 2026',
           data.ma_giang_vien || 'u-gv-01',
-          data.mo_ta?.trim() || 'Lớp học phần mới được Giảng viên phụ trách môn học khởi tạo'
+          data.mo_ta?.trim() || 'Lớp học phần mới được Giảng viên phụ trách môn học khởi tạo',
+          daHoc,
+          tongBuoi,
+          siSoDuKien
         );
-        const created = db.prepare(`SELECT * FROM lop_mon_hoc WHERE ma_lop = ?`).get(classCode);
+        const [created] = getEnrichedClasses(classCode);
         return sendJson(res, 201, created);
       } catch (err) {
         return sendJson(res, 400, { error: err.message });
       }
+    }
+  }
+
+  // 0B. PATCH & DELETE /api/classes/:maLop (Cập nhật thông tin / số buổi đã học / xóa lớp)
+  const classDetailMatch = pathname.match(/^\/?api\/classes\/([^/?#]+)$/);
+  if (classDetailMatch && (method === 'PATCH' || method === 'DELETE')) {
+    const classCode = decodeURIComponent(classDetailMatch[1]).toUpperCase();
+    const existing = db.prepare(`SELECT * FROM lop_mon_hoc WHERE ma_lop = ?`).get(classCode);
+    if (!existing) {
+      return sendJson(res, 404, { error: `Không tìm thấy lớp học phần "${classCode}".` });
+    }
+
+    if (method === 'PATCH') {
+      try {
+        const data = await parseBody(req);
+        const nextTongBuoi = data.tong_so_buoi !== undefined
+          ? Math.max(1, parseInt(data.tong_so_buoi, 10) || 15)
+          : Math.max(1, Number(existing.tong_so_buoi) || 15);
+
+        let nextDaHoc = Number(existing.so_buoi_da_hoc) || 0;
+        if (data.delta_buoi !== undefined) {
+          nextDaHoc = nextDaHoc + Number(data.delta_buoi || 0);
+        } else if (data.so_buoi_da_hoc !== undefined) {
+          nextDaHoc = parseInt(data.so_buoi_da_hoc, 10) || 0;
+        }
+        nextDaHoc = Math.max(0, Math.min(nextTongBuoi, nextDaHoc));
+
+        const nextSiSo = data.si_so_du_kien !== undefined
+          ? Math.max(0, parseInt(data.si_so_du_kien, 10) || 0)
+          : (Number(existing.si_so_du_kien) || 0);
+
+        db.prepare(`
+          UPDATE lop_mon_hoc
+          SET ten_lop = ?, ten_mon_hoc = ?, hoc_ky = ?, mo_ta = ?,
+              so_buoi_da_hoc = ?, tong_so_buoi = ?, si_so_du_kien = ?
+          WHERE ma_lop = ?
+        `).run(
+          data.ten_lop !== undefined && data.ten_lop.trim() ? data.ten_lop.trim() : existing.ten_lop,
+          data.ten_mon_hoc !== undefined && data.ten_mon_hoc.trim() ? data.ten_mon_hoc.trim() : existing.ten_mon_hoc,
+          data.hoc_ky !== undefined && data.hoc_ky.trim() ? data.hoc_ky.trim() : existing.hoc_ky,
+          data.mo_ta !== undefined ? String(data.mo_ta).trim() : existing.mo_ta,
+          nextDaHoc,
+          nextTongBuoi,
+          nextSiSo,
+          classCode
+        );
+
+        const [updated] = getEnrichedClasses(classCode);
+        return sendJson(res, 200, updated);
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+    }
+
+    if (method === 'DELETE') {
+      if (classCode === '21DTHC5') {
+        return sendJson(res, 400, { error: 'Không thể xóa lớp mặc định 21DTHC5 của đồ án mẫu.' });
+      }
+      const topicCount = db.prepare(`SELECT COUNT(*) as cnt FROM do_an_lop WHERE ma_lop = ?`).get(classCode).cnt;
+      if (topicCount > 0) {
+        return sendJson(res, 400, {
+          error: `Lớp ${classCode} vẫn còn ${topicCount} đề tài. Vui lòng xóa các đề tài trong lớp trước khi xóa lớp.`
+        });
+      }
+      db.prepare(`DELETE FROM thanh_vien_lop WHERE ma_lop = ?`).run(classCode);
+      db.prepare(`DELETE FROM lop_mon_hoc WHERE ma_lop = ?`).run(classCode);
+      return sendJson(res, 200, { success: true, ma_lop: classCode });
+    }
+  }
+
+  // 0C. POST /api/classes/:maLop/students (Thêm sinh viên mới hoặc gán SV có sẵn vào lớp)
+  const classStudentsMatch = pathname.match(/^\/?api\/classes\/([^/?#]+)\/students$/);
+  if (method === 'POST' && classStudentsMatch) {
+    const classCode = decodeURIComponent(classStudentsMatch[1]).toUpperCase();
+    const existingClass = db.prepare(`SELECT * FROM lop_mon_hoc WHERE ma_lop = ?`).get(classCode);
+    if (!existingClass) {
+      return sendJson(res, 404, { error: `Không tìm thấy lớp học phần "${classCode}".` });
+    }
+
+    try {
+      const data = await parseBody(req);
+      let studentId = data.ma_nguoi_dung ? String(data.ma_nguoi_dung).trim() : '';
+
+      if (studentId) {
+        const userRow = db.prepare(`SELECT * FROM nguoi_dung WHERE ma_nguoi_dung = ?`).get(studentId);
+        if (!userRow) {
+          return sendJson(res, 404, { error: 'Không tìm thấy sinh viên đã chọn.' });
+        }
+      } else {
+        const hoTen = (data.ho_ten || '').trim();
+        const email = (data.email || '').trim().toLowerCase();
+        if (!hoTen || !email) {
+          return sendJson(res, 400, { error: 'Vui lòng nhập đầy đủ Họ tên và Email của sinh viên.' });
+        }
+
+        const existedByEmail = db.prepare(`SELECT * FROM nguoi_dung WHERE LOWER(email) = ?`).get(email);
+        if (existedByEmail) {
+          studentId = existedByEmail.ma_nguoi_dung;
+        } else {
+          studentId = `u-sv-${Date.now()}`;
+          db.prepare(`
+            INSERT INTO nguoi_dung (ma_nguoi_dung, email, mat_khau_bam, ho_ten, vai_tro_he_thong, trang_thai_hoat_dong)
+            VALUES (?, ?, '$2b$10$hashed_sv_demo', ?, 'sinhvien', 1)
+          `).run(studentId, email, hoTen);
+        }
+      }
+
+      db.prepare(`INSERT OR IGNORE INTO thanh_vien_lop (ma_lop, ma_nguoi_dung) VALUES (?, ?)`).run(classCode, studentId);
+      const student = db.prepare(`SELECT ma_nguoi_dung, email, ho_ten, vai_tro_he_thong FROM nguoi_dung WHERE ma_nguoi_dung = ?`).get(studentId);
+      const [updatedClass] = getEnrichedClasses(classCode);
+      return sendJson(res, 201, { success: true, student, lop: updatedClass });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
     }
   }
 
@@ -219,17 +381,24 @@ const server = http.createServer(async (req, res) => {
         : null;
 
       const allMemberships = db.prepare(`
-        SELECT tv.vai_tro_trong_nhom, n.ma_nhom, n.ten_nhom, n.ma_do_an, d.ten_do_an, d.ten_mon_hoc
+        SELECT tv.vai_tro_trong_nhom, n.ma_nhom, n.ten_nhom, n.ma_do_an, d.ten_do_an, d.ten_mon_hoc,
+               COALESCE(dl.ma_lop, '21DTHC5') as ma_lop
         FROM thanh_vien_nhom tv
         JOIN nhom n ON tv.ma_nhom = n.ma_nhom
         JOIN do_an d ON n.ma_do_an = d.ma_do_an
+        LEFT JOIN do_an_lop dl ON d.ma_do_an = dl.ma_do_an
         WHERE tv.ma_nguoi_dung = ?
       `).all(u.ma_nguoi_dung);
+
+      const classMemberships = db.prepare(`
+        SELECT ma_lop FROM thanh_vien_lop WHERE ma_nguoi_dung = ? ORDER BY ma_lop ASC
+      `).all(u.ma_nguoi_dung).map(r => r.ma_lop);
 
       return {
         ...u,
         vai_tro_trong_nhom: activeRoleRow ? activeRoleRow.vai_tro_trong_nhom : null,
         danh_sach_nhom: allMemberships,
+        danh_sach_lop: classMemberships,
         da_co_nhom: allMemberships.length > 0
       };
     });
@@ -240,9 +409,11 @@ const server = http.createServer(async (req, res) => {
   // 3. GET /api/topics (Ngân hàng đề tài lớp học phần & trạng thái đăng ký nhóm/cá nhân)
   if (method === 'GET' && (pathname === 'api/topics' || pathname === '/api/topics')) {
     const projects = db.prepare(`
-      SELECT d.*, u.ho_ten as ten_giang_vien, u.email as email_giang_vien
+      SELECT d.*, u.ho_ten as ten_giang_vien, u.email as email_giang_vien,
+             COALESCE(dl.ma_lop, '21DTHC5') as ma_lop
       FROM do_an d
       LEFT JOIN nguoi_dung u ON d.ma_giang_vien = u.ma_nguoi_dung
+      LEFT JOIN do_an_lop dl ON d.ma_do_an = dl.ma_do_an
       ORDER BY d.thoi_gian_tao ASC
     `).all();
 
@@ -322,8 +493,13 @@ const server = http.createServer(async (req, res) => {
         VALUES (?, ?, ?, ?, 'chua_hoan_thanh', ?)
       `);
 
+      const insertTopicClass = db.prepare(`
+        INSERT OR REPLACE INTO do_an_lop (ma_do_an, ma_lop) VALUES (?, ?)
+      `);
+
       const createdTopics = [];
       const baseTimestamp = Date.now();
+      const defaultClassCode = (body.ma_lop || '21DTHC5').trim().toUpperCase();
 
       for (let i = 0; i < validTopics.length; i++) {
         const item = validTopics[i];
@@ -344,10 +520,12 @@ const server = http.createServer(async (req, res) => {
 
         const rawDesc = (item.noi_dung_muc_tieu || 'Xây dựng ứng dụng phần mềm theo yêu cầu môn học và bảo vệ trước giảng viên.').trim();
         const fullDesc = rawDesc.startsWith('[') ? rawDesc : `${prefix}${rawDesc}`;
-        const courseName = (item.ten_mon_hoc || body.ten_mon_hoc || 'Môn: Công nghệ phần mềm • Lớp 21DTHC5').trim();
+        const topicClassCode = (item.ma_lop || defaultClassCode).trim().toUpperCase();
+        const courseName = (item.ten_mon_hoc || body.ten_mon_hoc || `Môn: Công nghệ phần mềm • Lớp ${topicClassCode}`).trim();
         const gvId = item.ma_giang_vien || body.ma_giang_vien || 'u-gv-01';
 
         insertProject.run(newTopicId, item.ten_do_an.trim(), courseName, fullDesc, gvId);
+        insertTopicClass.run(newTopicId, topicClassCode);
 
         // Tự động khởi tạo 3 mốc tiến độ chuẩn cho từng đề tài mới
         insertMs.run(`moc-${baseTimestamp}-${i + 1}-1`, newTopicId, 'Mốc 1: Khảo sát yêu cầu & Phân tích nghiệp vụ', '2026-10-10', 'Xác định phạm vi đề tài, danh sách yêu cầu chức năng và sơ đồ Use Case.');
@@ -564,7 +742,7 @@ const server = http.createServer(async (req, res) => {
         VALUES (?, ?, ?, 'phan_cong_moi', ?, ?, 0)
       `);
       allUniqueIds.forEach((uid, idx) => {
-        const isLdr = uid === leaderId;
+        const isLdr = uid === effectiveLeaderId;
         insertNotif.run(
           `tb-${Date.now()}-${idx}`, uid, topicId,
           `Chào mừng đến với ${ten_nhom.trim()}`,
@@ -577,6 +755,86 @@ const server = http.createServer(async (req, res) => {
         ma_do_an: topicId,
         ma_nhom: newTeamId,
         ten_nhom: ten_nhom.trim()
+      });
+    } catch (err) {
+      return sendJson(res, 400, { error: err.message });
+    }
+  }
+
+  // 3G. POST /api/topics/:id/add-members (Giảng viên thêm SV chưa có nhóm vào nhóm chưa đủ thành viên)
+  const addMembersMatch = pathname.match(/^\/?api\/topics\/([^/]+)\/add-members$/);
+  if (method === 'POST' && addMembersMatch) {
+    const topicId = decodeURIComponent(addMembersMatch[1]);
+    try {
+      const { userIds = [] } = await parseBody(req);
+      const uniqueIds = Array.from(new Set((Array.isArray(userIds) ? userIds : []).filter(Boolean)));
+      if (uniqueIds.length === 0) {
+        return sendJson(res, 400, { error: 'Vui lòng chọn ít nhất 1 sinh viên để thêm vào nhóm!' });
+      }
+
+      const topic = db.prepare(`SELECT * FROM do_an WHERE ma_do_an = ?`).get(topicId);
+      if (!topic) return sendJson(res, 404, { error: 'Không tìm thấy đề tài' });
+
+      const team = db.prepare(`SELECT * FROM nhom WHERE ma_do_an = ?`).get(topicId);
+      if (!team) {
+        return sendJson(res, 400, { error: 'Đề tài này chưa có nhóm thực hiện. Hãy dùng chức năng Lập nhóm mới!' });
+      }
+
+      const currentMembers = db.prepare(`SELECT ma_nguoi_dung FROM thanh_vien_nhom WHERE ma_nhom = ?`).all(team.ma_nhom);
+      const currentSet = new Set(currentMembers.map(m => m.ma_nguoi_dung));
+      const newIds = uniqueIds.filter(id => !currentSet.has(id));
+      if (newIds.length === 0) {
+        return sendJson(res, 400, { error: 'Các sinh viên đã chọn đều đã nằm trong nhóm này!' });
+      }
+
+      const meta = parseTopicMeta(topic.noi_dung_muc_tieu);
+      if (!meta.is_unlimited && meta.so_luong_toi_da && (currentMembers.length + newIds.length) > meta.so_luong_toi_da) {
+        const remaining = Math.max(0, meta.so_luong_toi_da - currentMembers.length);
+        return sendJson(res, 400, {
+          error: `Nhóm "${team.ten_nhom}" giới hạn tối đa ${meta.so_luong_toi_da} SV (hiện còn ${remaining} chỗ trống)!`
+        });
+      }
+
+      const placeholders = newIds.map(() => '?').join(',');
+      const conflict = db.prepare(`
+        SELECT tv.ma_nguoi_dung, u.ho_ten, n.ten_nhom
+        FROM thanh_vien_nhom tv
+        JOIN nhom n ON tv.ma_nhom = n.ma_nhom
+        JOIN do_an d ON n.ma_do_an = d.ma_do_an
+        JOIN nguoi_dung u ON tv.ma_nguoi_dung = u.ma_nguoi_dung
+        WHERE d.ten_mon_hoc = ? AND tv.ma_nguoi_dung IN (${placeholders})
+        LIMIT 1
+      `).get(topic.ten_mon_hoc, ...newIds);
+
+      if (conflict) {
+        return sendJson(res, 400, {
+          error: `Sinh viên "${conflict.ho_ten}" đã thuộc nhóm "${conflict.ten_nhom}" trong môn học này!`
+        });
+      }
+
+      const insertMember = db.prepare(`
+        INSERT INTO thanh_vien_nhom (ma_thanh_vien_nhom, ma_nhom, ma_nguoi_dung, vai_tro_trong_nhom)
+        VALUES (?, ?, ?, 'thanh_vien')
+      `);
+      const insertNotif = db.prepare(`
+        INSERT INTO thong_bao (ma_thong_bao, ma_nguoi_dung, ma_do_an, loai_thong_bao, tieu_de, noi_dung, trang_thai_doc)
+        VALUES (?, ?, ?, 'phan_cong_moi', ?, ?, 0)
+      `);
+
+      const now = Date.now();
+      newIds.forEach((uid, idx) => {
+        insertMember.run(`tvn-${now}-${idx}`, team.ma_nhom, uid);
+        insertNotif.run(
+          `tb-${now}-${idx}`, uid, topicId,
+          `Bạn đã được thêm vào ${team.ten_nhom}`,
+          `Giảng viên đã bổ sung bạn vào "${team.ten_nhom}" thực hiện đề tài "${topic.ten_do_an}".`
+        );
+      });
+
+      return sendJson(res, 200, {
+        success: true,
+        addedCount: newIds.length,
+        ten_nhom: team.ten_nhom
       });
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
@@ -622,6 +880,7 @@ const server = http.createServer(async (req, res) => {
       db.prepare(`DELETE FROM thanh_vien_nhom WHERE ma_nhom IN (SELECT ma_nhom FROM nhom WHERE ma_do_an = ?)`).run(topicId);
       db.prepare(`DELETE FROM nhom WHERE ma_do_an = ?`).run(topicId);
       db.prepare(`DELETE FROM lien_ket_github WHERE ma_do_an = ?`).run(topicId);
+      db.prepare(`DELETE FROM do_an_lop WHERE ma_do_an = ?`).run(topicId);
       db.prepare(`DELETE FROM do_an WHERE ma_do_an = ?`).run(topicId);
 
       return sendJson(res, 200, {
@@ -962,8 +1221,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ==========================================
-  // 14. GITHUB DASHBOARD INTEGRATION APIs
+  // 14. GITHUB DASHBOARD INTEGRATION APIs (Role-based + Cooldown 5p + ETag)
   // ==========================================
+  const GITHUB_SYNC_COOLDOWN_MS = 5 * 60 * 1000; // 5 phút giữa mỗi lần làm mới
+
   function parseGithubRepoUrl(inputUrl = '') {
     const trimmed = inputUrl.trim().replace(/\.git$/i, '').replace(/\/+$/, '');
     const matchUrl = trimmed.match(/github\.com\/([^/\s]+)\/([^/\s]+)/i);
@@ -977,36 +1238,55 @@ const server = http.createServer(async (req, res) => {
     return null;
   }
 
-  async function fetchGithubSnapshot(owner, repo, token = '') {
-    const headers = {
+  async function fetchGithubSnapshot(owner, repo, token = '', options = {}) {
+    const baseHeaders = {
       'User-Agent': 'DACS-Project-Tracker/1.0',
       'Accept': 'application/vnd.github+json'
     };
     if (token && token.trim()) {
-      headers['Authorization'] = `Bearer ${token.trim()}`;
+      baseHeaders['Authorization'] = `Bearer ${token.trim()}`;
     }
 
+    const handleGhError = async (r) => {
+      const errBody = await r.json().catch(() => ({}));
+      const msg = errBody.message || `GitHub HTTP ${r.status}`;
+      if (r.status === 404) throw new Error(`Không tìm thấy Repository "${owner}/${repo}" (hoặc Repo ở chế độ Private cần Token).`);
+      if (r.status === 403 && /rate limit/i.test(msg)) throw new Error('Đã chạm giới hạn truy vấn miễn phí của GitHub API (60 req/giờ). Hãy gắn Personal Access Token hoặc dùng dữ liệu cache.');
+      throw new Error(`Lỗi GitHub API: ${msg}`);
+    };
+
     const ghFetch = async (url) => {
-      const r = await fetch(url, { headers });
-      if (!r.ok) {
-        const errBody = await r.json().catch(() => ({}));
-        const msg = errBody.message || `GitHub HTTP ${r.status}`;
-        if (r.status === 404) throw new Error(`Không tìm thấy Repository "${owner}/${repo}" (hoặc Repo ở chế độ Private cần Token).`);
-        if (r.status === 403 && /rate limit/i.test(msg)) throw new Error('Đã chạm giới hạn truy vấn miễn phí của GitHub API (60 req/giờ). Hãy gắn Personal Access Token hoặc dùng dữ liệu cache.');
-        throw new Error(`Lỗi GitHub API: ${msg}`);
-      }
+      const r = await fetch(url, { headers: baseHeaders });
+      if (!r.ok) await handleGhError(r);
       return r.json();
     };
 
-    const [repoInfo, commitsRaw, contributorsRaw, branchesRaw, pullsRaw] = await Promise.all([
+    // Kiểm tra trước /commits kèm If-None-Match (ETag): nếu 304 Not Modified sẽ KHÔNG trừ quota API
+    const commitHeaders = { ...baseHeaders };
+    if (!options.force && options.commitsEtag) {
+      commitHeaders['If-None-Match'] = options.commitsEtag;
+    }
+    const commitsResp = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits?per_page=35`, { headers: commitHeaders });
+    if (commitsResp.status === 304) {
+      return { notModified: true, etag: options.commitsEtag };
+    }
+    if (!commitsResp.ok) {
+      await handleGhError(commitsResp);
+    }
+
+    const commitsEtag = commitsResp.headers.get('etag') || null;
+    const commitsRaw = await commitsResp.json();
+
+    const [repoInfo, contributorsRaw, branchesRaw, pullsRaw] = await Promise.all([
       ghFetch(`https://api.github.com/repos/${owner}/${repo}`),
-      ghFetch(`https://api.github.com/repos/${owner}/${repo}/commits?per_page=35`),
       ghFetch(`https://api.github.com/repos/${owner}/${repo}/contributors?per_page=30`).catch(() => []),
       ghFetch(`https://api.github.com/repos/${owner}/${repo}/branches?per_page=20`).catch(() => []),
       ghFetch(`https://api.github.com/repos/${owner}/${repo}/pulls?state=all&per_page=15`).catch(() => [])
     ]);
 
     return {
+      notModified: false,
+      _meta: { commitsEtag },
       repo: {
         fullName: repoInfo.full_name,
         description: repoInfo.description || '',
@@ -1052,9 +1332,77 @@ const server = http.createServer(async (req, res) => {
     };
   }
 
-  function buildGithubDashboardResponse(linkRow, projectId) {
+  function getCooldownRemainingSeconds(lastSyncedAt) {
+    if (!lastSyncedAt) return 0;
+    const ms = Date.parse(lastSyncedAt);
+    if (Number.isNaN(ms)) return 0;
+    const elapsed = Math.max(0, Date.now() - ms);
+    return elapsed < GITHUB_SYNC_COOLDOWN_MS ? Math.ceil((GITHUB_SYNC_COOLDOWN_MS - elapsed) / 1000) : 0;
+  }
+
+  async function performGithubSyncWithCooldown(linkRow, projectId, { force = false, trigger = 'manual' } = {}) {
+    let cachedPayload = null;
+    try { cachedPayload = linkRow.cached_payload_json ? JSON.parse(linkRow.cached_payload_json) : null; } catch {}
+
+    const remainingSeconds = getCooldownRemainingSeconds(linkRow.last_synced_at);
+    if (cachedPayload && !force && remainingSeconds > 0) {
+      const mins = Math.floor(remainingSeconds / 60);
+      const secs = remainingSeconds % 60;
+      const waitLabel = mins > 0 ? `${mins} phút ${secs} giây` : `${secs} giây`;
+      return {
+        row: linkRow,
+        syncMeta: {
+          status: 'cooldown',
+          cooldownSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+          remainingSeconds,
+          message: `Dữ liệu vừa được đồng bộ cách đây chưa tới 5 phút. Vui lòng đợi thêm ${waitLabel} để tránh hao quota GitHub API.`
+        }
+      };
+    }
+
+    const prevEtag = cachedPayload?._meta?.commitsEtag || null;
+    const snapshot = await fetchGithubSnapshot(linkRow.repo_owner, linkRow.repo_name, linkRow.access_token || '', {
+      force,
+      commitsEtag: prevEtag
+    });
+    const nowIso = new Date().toISOString();
+
+    if (snapshot.notModified && cachedPayload) {
+      db.prepare(`UPDATE lien_ket_github SET last_synced_at = ? WHERE ma_do_an = ?`).run(nowIso, projectId);
+      const updatedRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
+      return {
+        row: updatedRow,
+        syncMeta: {
+          status: 'not_modified',
+          cooldownSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+          remainingSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+          message: 'Repo chưa có commit mới kể từ lần kiểm tra trước (GitHub 304 Not Modified — không tốn quota API).'
+        }
+      };
+    }
+
+    db.prepare(`
+      UPDATE lien_ket_github
+      SET cached_payload_json = ?, default_branch = ?, last_synced_at = ?
+      WHERE ma_do_an = ?
+    `).run(JSON.stringify(snapshot), snapshot.repo.defaultBranch || linkRow.default_branch, nowIso, projectId);
+    const updatedRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
+    return {
+      row: updatedRow,
+      syncMeta: {
+        status: 'synced',
+        cooldownSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        remainingSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        message: force
+          ? 'Đã bắt buộc đồng bộ dữ liệu mới nhất từ GitHub!'
+          : (trigger === 'auto' ? 'Đã tự động cập nhật dữ liệu mới nhất từ GitHub!' : 'Đã đồng bộ dữ liệu mới nhất từ GitHub!')
+      }
+    };
+  }
+
+  function buildGithubDashboardResponse(linkRow, projectId, syncMeta = null) {
     if (!linkRow) {
-      return { connected: false, config: null, dashboard: null };
+      return { connected: false, config: null, dashboard: null, syncMeta: null };
     }
 
     let mapping = {};
@@ -1119,6 +1467,8 @@ const server = http.createServer(async (req, res) => {
       };
     });
 
+    const cooldownRemaining = getCooldownRemainingSeconds(linkRow.last_synced_at);
+
     return {
       connected: true,
       config: {
@@ -1129,7 +1479,15 @@ const server = http.createServer(async (req, res) => {
         default_branch: linkRow.default_branch,
         hasToken: Boolean(linkRow.access_token),
         member_mapping: mapping,
-        last_synced_at: linkRow.last_synced_at
+        last_synced_at: linkRow.last_synced_at,
+        cooldown_seconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        cooldown_remaining_seconds: cooldownRemaining
+      },
+      syncMeta: syncMeta || {
+        status: 'cache',
+        cooldownSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        remainingSeconds: cooldownRemaining,
+        message: null
       },
       dashboard: payload ? {
         ...payload,
@@ -1139,24 +1497,20 @@ const server = http.createServer(async (req, res) => {
     };
   }
 
-  // 14A. GET /api/github/dashboard?projectId=...
+  // 14A. GET /api/github/dashboard?projectId=...&autoSync=1|0
   if (method === 'GET' && (pathname === 'api/github/dashboard' || pathname === '/api/github/dashboard')) {
     const projectId = parsedUrl.searchParams.get('projectId') || 'da-dacs-01';
+    const autoSync = parsedUrl.searchParams.get('autoSync') === '1';
     let linkRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
     if (!linkRow) {
-      return sendJson(res, 200, { connected: false, config: null, dashboard: null });
+      return sendJson(res, 200, { connected: false, config: null, dashboard: null, syncMeta: null });
     }
-    // Nếu mới seed chưa có cache thì tự đồng bộ lần đầu (không làm lỗi nếu offline)
-    if (!linkRow.cached_payload_json) {
+
+    // Tự đồng bộ nếu chưa có cache lần đầu HOẶC bật autoSync (Giảng viên / SV bật công tắc)
+    if (!linkRow.cached_payload_json || autoSync) {
       try {
-        const snapshot = await fetchGithubSnapshot(linkRow.repo_owner, linkRow.repo_name, linkRow.access_token || '');
-        const nowIso = new Date().toISOString();
-        db.prepare(`
-          UPDATE lien_ket_github
-          SET cached_payload_json = ?, default_branch = ?, last_synced_at = ?
-          WHERE ma_do_an = ?
-        `).run(JSON.stringify(snapshot), snapshot.repo.defaultBranch || linkRow.default_branch, nowIso, projectId);
-        linkRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
+        const result = await performGithubSyncWithCooldown(linkRow, projectId, { force: false, trigger: 'auto' });
+        return sendJson(res, 200, buildGithubDashboardResponse(result.row, projectId, result.syncMeta));
       } catch (err) {
         const resp = buildGithubDashboardResponse(linkRow, projectId);
         resp.syncWarning = err.message;
@@ -1183,7 +1537,7 @@ const server = http.createServer(async (req, res) => {
         : (existing?.member_mapping_json || '{}');
 
       // Gọi GitHub API ngay để xác nhận repo tồn tại và lấy snapshot
-      const snapshot = await fetchGithubSnapshot(parsed.owner, parsed.repo, tokenToUse);
+      const snapshot = await fetchGithubSnapshot(parsed.owner, parsed.repo, tokenToUse, { force: true });
       const nowIso = new Date().toISOString();
 
       if (existing) {
@@ -1209,29 +1563,28 @@ const server = http.createServer(async (req, res) => {
       }
 
       const updatedRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
-      return sendJson(res, 200, buildGithubDashboardResponse(updatedRow, projectId));
+      return sendJson(res, 200, buildGithubDashboardResponse(updatedRow, projectId, {
+        status: 'synced',
+        cooldownSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        remainingSeconds: Math.round(GITHUB_SYNC_COOLDOWN_MS / 1000),
+        message: 'Đã kết nối Repository GitHub và đồng bộ dữ liệu thành công!'
+      }));
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }
   }
 
-  // 14C. POST /api/github/sync?projectId=... (Đồng bộ dữ liệu mới nhất từ GitHub)
+  // 14C. POST /api/github/sync?projectId=...&force=1|0 (Đồng bộ dữ liệu mới nhất từ GitHub có Cooldown 5 phút)
   if (method === 'POST' && (pathname === 'api/github/sync' || pathname === '/api/github/sync')) {
     try {
       const projectId = parsedUrl.searchParams.get('projectId') || 'da-dacs-01';
+      const force = parsedUrl.searchParams.get('force') === '1';
       const linkRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
       if (!linkRow) {
         return sendJson(res, 404, { error: 'Dự án này chưa kết nối Repository GitHub.' });
       }
-      const snapshot = await fetchGithubSnapshot(linkRow.repo_owner, linkRow.repo_name, linkRow.access_token || '');
-      const nowIso = new Date().toISOString();
-      db.prepare(`
-        UPDATE lien_ket_github
-        SET cached_payload_json = ?, default_branch = ?, last_synced_at = ?
-        WHERE ma_do_an = ?
-      `).run(JSON.stringify(snapshot), snapshot.repo.defaultBranch || linkRow.default_branch, nowIso, projectId);
-      const updatedRow = db.prepare(`SELECT * FROM lien_ket_github WHERE ma_do_an = ?`).get(projectId);
-      return sendJson(res, 200, buildGithubDashboardResponse(updatedRow, projectId));
+      const result = await performGithubSyncWithCooldown(linkRow, projectId, { force, trigger: 'manual' });
+      return sendJson(res, 200, buildGithubDashboardResponse(result.row, projectId, result.syncMeta));
     } catch (err) {
       return sendJson(res, 400, { error: err.message });
     }

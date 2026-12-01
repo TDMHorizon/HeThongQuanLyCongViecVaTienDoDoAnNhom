@@ -86,8 +86,14 @@ export default function ClassroomPortalView() {
     classes,
     activeClassId,
     setActiveClassId,
+    classroomViewMode,
+    enterClassDetail,
+    backToClassList,
     createClass,
-    topics,
+    updateClass,
+    deleteClass,
+    addClassStudent,
+    topics: allTopics,
     users,
     currentUser,
     currentUserId,
@@ -100,28 +106,49 @@ export default function ClassroomPortalView() {
     deleteTopic,
     registerSoloTopic,
     registerTeamTopic,
+    addMembersToTopic,
     resetTopicRegistration
   } = useProject();
 
-  // Bộ lọc & tìm kiếm cho Bảng Tổng hợp Lớp duy nhất của GVPTMH
-  const [lecturerFilter, setLecturerFilter] = useState('all'); // 'all' | 'active' | 'open' | 'unassigned_sv'
+  // Lọc danh sách đề tài thuộc lớp đang xem
+  const topics = useMemo(() => {
+    return allTopics.filter(t => (t.ma_lop || '21DTHC5') === activeClassId);
+  }, [allTopics, activeClassId]);
+
+  // Bộ lọc & tìm kiếm cho màn hình Chọn Lớp & Bảng Tổng hợp Lớp
+  const [classSearch, setClassSearch] = useState('');
+  const [lecturerFilter, setLecturerFilter] = useState('all'); // 'all' | 'active' | 'open' | 'all_sv' | 'unassigned_sv'
   const [lecturerSearch, setLecturerSearch] = useState('');
   const [studentTopicFilter, setStudentTopicFilter] = useState('all'); // 'all' | 'open' | 'taken'
 
   // Modals
   const [isCreateClassModalOpen, setIsCreateClassModalOpen] = useState(false);
+  const [editingClass, setEditingClass] = useState(null);
+  const [isAddStudentModalOpen, setIsAddStudentModalOpen] = useState(false);
+  const [addStudentMode, setAddStudentMode] = useState('new'); // 'new' | 'existing'
+  const [addStudentForm, setAddStudentForm] = useState({ ho_ten: '', email: '', existingUserId: '' });
   const [isCreateTopicModalOpen, setIsCreateTopicModalOpen] = useState(false);
   const [teamModalTopic, setTeamModalTopic] = useState(null);
   const [soloConfirmTopic, setSoloConfirmTopic] = useState(null);
   const [detailTopicModal, setDetailTopicModal] = useState(null);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [assignMode, setAssignMode] = useState('existing'); // 'existing' | 'new'
+  const [assignStudentIds, setAssignStudentIds] = useState([]);
+  const [assignTargetGroupId, setAssignTargetGroupId] = useState('');
+  const [assignNewTopicId, setAssignNewTopicId] = useState('');
+  const [assignNewGroupName, setAssignNewGroupName] = useState('');
+  const [assignNewLeaderId, setAssignNewLeaderId] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Form tạo lớp mới
+  // Form tạo / sửa lớp
   const [classForm, setClassForm] = useState({
     ma_lop: '',
     ten_lop: '',
     ten_mon_hoc: 'Công nghệ phần mềm',
     hoc_ky: 'Học kỳ 1 • 2026',
+    so_buoi_da_hoc: 0,
+    tong_so_buoi: 15,
+    si_so_du_kien: 0,
     mo_ta: ''
   });
 
@@ -169,15 +196,35 @@ export default function ClassroomPortalView() {
   // Modal nhận đề tài cá nhân
   const [soloStudentId, setSoloStudentId] = useState('');
 
-  // Danh sách sinh viên
-  const students = useMemo(() => {
+  // Danh sách toàn bộ sinh viên & sinh viên thuộc lớp đang xem
+  const allStudents = useMemo(() => {
     return users.filter(u => u.vai_tro_he_thong === 'sinhvien');
   }, [users]);
 
-  // Task B3 & UI Lock: Map xác định toàn diện các sinh viên đã có nhóm hoặc đã nhận đề tài
+  const students = useMemo(() => {
+    return allStudents.filter(u => Array.isArray(u.danh_sach_lop) && u.danh_sach_lop.includes(activeClassId));
+  }, [allStudents, activeClassId]);
+
+  const studentsNotInClass = useMemo(() => {
+    return allStudents.filter(u => !Array.isArray(u.danh_sach_lop) || !u.danh_sach_lop.includes(activeClassId));
+  }, [allStudents, activeClassId]);
+
+  // Danh sách lớp đã lọc ở màn hình Chọn Ô Lớp
+  const filteredClasses = useMemo(() => {
+    const kw = classSearch.trim().toLowerCase();
+    if (!kw) return classes;
+    return classes.filter(c =>
+      (c.ma_lop || '').toLowerCase().includes(kw) ||
+      (c.ten_lop || '').toLowerCase().includes(kw) ||
+      (c.ten_mon_hoc || '').toLowerCase().includes(kw) ||
+      (c.hoc_ky || '').toLowerCase().includes(kw)
+    );
+  }, [classes, classSearch]);
+
+  // Task B3 & UI Lock: Map xác định toàn diện các sinh viên đã có nhóm hoặc đã nhận đề tài TRONG LỚP HIỆN TẠI
   const assignedStudentMap = useMemo(() => {
     const map = {};
-    // 1. Quét từ topics (nguồn trạng thái tức thời của các nhóm đã đăng ký đề tài)
+    // 1. Quét từ topics của lớp đang xem
     topics.forEach(t => {
       if (t.da_dang_ky && t.team) {
         const teamName = t.team.ten_nhom || 'Đã có nhóm';
@@ -186,30 +233,33 @@ export default function ClassroomPortalView() {
           const mId = m.ma_nguoi_dung || m.ma_sinh_vien || m.id;
           if (mId) {
             map[mId] = {
+              ma_do_an: t.ma_do_an,
               ten_nhom: teamName,
               ten_do_an: t.ten_do_an || '',
-              vai_tro: m.vai_tro || 'Thành viên'
+              vai_tro: m.vai_tro_trong_nhom === 'nhom_truong' ? 'Nhóm trưởng' : 'Thành viên'
             };
           }
         });
       }
     });
 
-    // 2. Quét bổ sung từ users.danh_sach_nhom (từ backend)
+    // 2. Quét bổ sung từ users.danh_sach_nhom trong đúng lớp đang xem
     users.forEach(u => {
       if (Array.isArray(u.danh_sach_nhom) && u.danh_sach_nhom.length > 0) {
-        if (!map[u.ma_nguoi_dung]) {
+        const matchedGroup = u.danh_sach_nhom.find(g => (g.ma_lop || '21DTHC5') === activeClassId);
+        if (matchedGroup && !map[u.ma_nguoi_dung]) {
           map[u.ma_nguoi_dung] = {
-            ten_nhom: u.danh_sach_nhom[0].ten_nhom || 'Đã có nhóm',
-            ten_do_an: u.danh_sach_nhom[0].ten_do_an || '',
-            vai_tro: u.danh_sach_nhom[0].vai_tro || 'Thành viên'
+            ma_do_an: matchedGroup.ma_do_an,
+            ten_nhom: matchedGroup.ten_nhom || 'Đã có nhóm',
+            ten_do_an: matchedGroup.ten_do_an || '',
+            vai_tro: matchedGroup.vai_tro_trong_nhom === 'nhom_truong' ? 'Nhóm trưởng' : 'Thành viên'
           };
         }
       }
     });
 
     return map;
-  }, [topics, users]);
+  }, [topics, users, activeClassId]);
 
   // Các nhóm đã hình thành trong lớp
   const registeredGroups = useMemo(() => {
@@ -223,8 +273,16 @@ export default function ClassroomPortalView() {
 
   // Sinh viên chưa có nhóm & tiến độ trung bình lớp (phục vụ thanh tổng hợp GVPTMH)
   const unassignedStudents = useMemo(() => {
-    return students.filter(s => !s.da_co_nhom);
-  }, [students]);
+    return students.filter(s => !assignedStudentMap[s.ma_nguoi_dung]);
+  }, [students, assignedStudentMap]);
+
+  // Các nhóm đang làm nhưng vẫn còn chỗ trống (để Giảng viên thêm SV chưa có nhóm vào)
+  const groupsWithOpenSlots = useMemo(() => {
+    return registeredGroups.filter(g => {
+      const currentCount = g.team?.members?.length || 0;
+      return Boolean(g.is_unlimited) || currentCount < (Number(g.so_luong_toi_da) || 3);
+    });
+  }, [registeredGroups]);
 
   const averageClassProgress = useMemo(() => {
     if (registeredGroups.length === 0) return 0;
@@ -245,14 +303,104 @@ export default function ClassroomPortalView() {
     });
   }, [topics, lecturerFilter, lecturerSearch]);
 
-  const filteredUnassignedStudents = useMemo(() => {
+  // Danh sách Sinh viên hiển thị cho tab "Danh sách SV" & "SV chưa nhóm" (luôn đẩy SV chưa có nhóm lên đầu)
+  const filteredLecturerStudents = useMemo(() => {
+    const baseList = lecturerFilter === 'unassigned_sv'
+      ? unassignedStudents
+      : [...students].sort((a, b) => Number(Boolean(assignedStudentMap[a.ma_nguoi_dung])) - Number(Boolean(assignedStudentMap[b.ma_nguoi_dung])));
     const keyword = lecturerSearch.trim().toLowerCase();
-    if (!keyword) return unassignedStudents;
-    return unassignedStudents.filter(s =>
-      (s.ho_ten || '').toLowerCase().includes(keyword) ||
-      (s.email || '').toLowerCase().includes(keyword)
-    );
-  }, [unassignedStudents, lecturerSearch]);
+    if (!keyword) return baseList;
+    return baseList.filter(s => {
+      const info = assignedStudentMap[s.ma_nguoi_dung];
+      return (
+        (s.ho_ten || '').toLowerCase().includes(keyword) ||
+        (s.email || '').toLowerCase().includes(keyword) ||
+        (info?.ten_nhom || '').toLowerCase().includes(keyword) ||
+        (info?.ten_do_an || '').toLowerCase().includes(keyword)
+      );
+    });
+  }, [lecturerFilter, unassignedStudents, students, assignedStudentMap, lecturerSearch]);
+
+  // Mở hộp thoại Xếp nhóm cho SV chưa có nhóm (GVPTMH)
+  const handleOpenAssignModal = (preselectedIds = [], preferredMode = null) => {
+    const fallbackIds = unassignedStudents.map(s => s.ma_nguoi_dung);
+    const initialIds = preselectedIds.length > 0 ? preselectedIds : fallbackIds;
+    const mode = preferredMode || (groupsWithOpenSlots.length > 0 && initialIds.length === 1 ? 'existing' : (groupsWithOpenSlots.length > 0 && preselectedIds.length === 0 ? 'new' : (groupsWithOpenSlots.length > 0 ? 'existing' : 'new')));
+    const firstTopic = openTopics.find(t => t.is_unlimited || (Number(t.so_luong_toi_da) || 3) >= Math.max(1, initialIds.length)) || openTopics[0];
+    const nextNum = registeredGroups.filter(g => g.quy_mo === 'nhom').length + 5;
+
+    setAssignStudentIds(initialIds);
+    setAssignMode(mode);
+    setAssignTargetGroupId(groupsWithOpenSlots[0]?.ma_do_an || '');
+    setAssignNewTopicId(firstTopic?.ma_do_an || '');
+    setAssignNewLeaderId(initialIds[0] || '');
+    setAssignNewGroupName(`Nhóm Đồ án Môn học 0${nextNum}`);
+    setAssignModalOpen(true);
+  };
+
+  const handleToggleAssignStudent = (studentId) => {
+    setAssignStudentIds(prev => {
+      const exists = prev.includes(studentId);
+      const next = exists ? prev.filter(id => id !== studentId) : [...prev, studentId];
+      if (!next.includes(assignNewLeaderId)) {
+        setAssignNewLeaderId(next[0] || '');
+      }
+      return next;
+    });
+  };
+
+  const handleAssignSubmit = async (e) => {
+    e.preventDefault();
+    if (assignStudentIds.length === 0) {
+      alert('Vui lòng chọn ít nhất 1 sinh viên chưa có nhóm!');
+      return;
+    }
+    try {
+      setSubmitting(true);
+      if (assignMode === 'existing') {
+        if (!assignTargetGroupId) {
+          alert('Vui lòng chọn nhóm đang thực hiện còn chỗ trống!');
+          return;
+        }
+        const res = await addMembersToTopic(assignTargetGroupId, assignStudentIds);
+        setAssignModalOpen(false);
+        alert(`Đã thêm ${assignStudentIds.length} sinh viên vào "${res.ten_nhom}" thành công!`);
+      } else {
+        if (!assignNewTopicId) {
+          alert('Hiện chưa có đề tài trống phù hợp. Vui lòng bấm "+ Thêm Đề tài" trước!');
+          return;
+        }
+        const targetTopic = openTopics.find(t => t.ma_do_an === assignNewTopicId);
+        if (!targetTopic) {
+          alert('Không tìm thấy đề tài đã chọn!');
+          return;
+        }
+        if (!targetTopic.is_unlimited && assignStudentIds.length > (Number(targetTopic.so_luong_toi_da) || 3)) {
+          alert(`Đề tài "${targetTopic.ten_do_an}" chỉ cho phép tối đa ${targetTopic.so_luong_toi_da} SV!`);
+          return;
+        }
+        if (!targetTopic.is_unlimited && Number(targetTopic.so_luong_toi_da) === 1 && assignStudentIds.length === 1) {
+          await registerSoloTopic(assignNewTopicId, assignStudentIds[0], { stayInClassroom: true });
+        } else {
+          if (!assignNewGroupName.trim()) {
+            alert('Vui lòng nhập tên nhóm mới!');
+            return;
+          }
+          await registerTeamTopic(assignNewTopicId, {
+            ten_nhom: assignNewGroupName.trim(),
+            leaderId: assignNewLeaderId || assignStudentIds[0],
+            memberIds: assignStudentIds
+          }, { stayInClassroom: true });
+        }
+        setAssignModalOpen(false);
+        alert('Đã xếp nhóm và nhận đề tài cho sinh viên thành công!');
+      }
+    } catch (err) {
+      alert(`Lỗi xếp nhóm: ${err.message}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   // Thông tin lớp hiện tại
   const currentClassInfo = useMemo(() => {
@@ -296,24 +444,119 @@ export default function ClassroomPortalView() {
     }
   };
 
-  // Thao tác Tạo Lớp mới (GVPTMH)
+  // Mở modal Tạo Lớp mới / Chỉnh sửa Lớp (GVPTMH)
+  const handleOpenCreateClassModal = () => {
+    setEditingClass(null);
+    setClassForm({
+      ma_lop: '',
+      ten_lop: '',
+      ten_mon_hoc: 'Công nghệ phần mềm',
+      hoc_ky: 'Học kỳ 1 • 2026',
+      so_buoi_da_hoc: 0,
+      tong_so_buoi: 15,
+      si_so_du_kien: 0,
+      mo_ta: ''
+    });
+    setIsCreateClassModalOpen(true);
+  };
+
+  const handleOpenEditClassModal = (cls, e) => {
+    if (e) e.stopPropagation();
+    setEditingClass(cls);
+    setClassForm({
+      ma_lop: cls.ma_lop || '',
+      ten_lop: cls.ten_lop || '',
+      ten_mon_hoc: cls.ten_mon_hoc || 'Công nghệ phần mềm',
+      hoc_ky: cls.hoc_ky || 'Học kỳ 1 • 2026',
+      so_buoi_da_hoc: Number(cls.so_buoi_da_hoc || 0),
+      tong_so_buoi: Math.max(1, Number(cls.tong_so_buoi || 15)),
+      si_so_du_kien: Number(cls.si_so_du_kien || 0),
+      mo_ta: cls.mo_ta || ''
+    });
+    setIsCreateClassModalOpen(true);
+  };
+
+  // Thao tác Tạo / Cập nhật Lớp (GVPTMH)
   const handleCreateClassSubmit = async (e) => {
     e.preventDefault();
     if (!classForm.ma_lop.trim()) return;
     try {
       setSubmitting(true);
-      await createClass(classForm);
-      setClassForm({
-        ma_lop: '',
-        ten_lop: '',
-        ten_mon_hoc: 'Công nghệ phần mềm',
-        hoc_ky: 'Học kỳ 1 • 2026',
-        mo_ta: ''
-      });
-      setIsCreateClassModalOpen(false);
-      alert('Tạo Lớp môn học mới thành công!');
+      if (editingClass) {
+        await updateClass(editingClass.ma_lop, classForm);
+        setIsCreateClassModalOpen(false);
+        setEditingClass(null);
+        alert(`Đã cập nhật thông tin lớp ${editingClass.ma_lop} thành công!`);
+      } else {
+        await createClass(classForm);
+        setIsCreateClassModalOpen(false);
+        alert('Tạo Lớp môn học mới thành công!');
+      }
     } catch (err) {
-      alert(`Lỗi tạo lớp: ${err.message}`);
+      alert(`Lỗi lưu lớp: ${err.message}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Cập nhật nhanh số buổi đã học (+1 / -1) trực tiếp trên ô lớp hoặc header
+  const handleStepSession = async (cls, delta, e) => {
+    if (e) e.stopPropagation();
+    if (!isLecturer || !cls?.ma_lop) return;
+    try {
+      await updateClass(cls.ma_lop, { delta_buoi: delta });
+    } catch (err) {
+      alert(`Lỗi cập nhật số buổi: ${err.message}`);
+    }
+  };
+
+  // Xóa lớp học phần phụ trợ (GVPTMH)
+  const handleDeleteClassClick = async (cls, e) => {
+    if (e) e.stopPropagation();
+    if (!cls?.ma_lop) return;
+    if (!window.confirm(`Bạn có chắc chắn muốn xóa lớp "${cls.ten_lop}" (${cls.ma_lop})?`)) return;
+    try {
+      setSubmitting(true);
+      await deleteClass(cls.ma_lop);
+      alert(`Đã xóa lớp ${cls.ma_lop} thành công!`);
+    } catch (err) {
+      alert(`Không thể xóa lớp: ${err.message}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Mở modal thêm Sinh viên vào lớp hiện tại
+  const handleOpenAddStudentModal = () => {
+    setAddStudentMode(studentsNotInClass.length > 0 ? 'existing' : 'new');
+    setAddStudentForm({
+      ho_ten: '',
+      email: '',
+      existingUserId: studentsNotInClass[0]?.ma_nguoi_dung || ''
+    });
+    setIsAddStudentModalOpen(true);
+  };
+
+  const handleAddStudentSubmit = async (e) => {
+    e.preventDefault();
+    try {
+      setSubmitting(true);
+      if (addStudentMode === 'existing') {
+        if (!addStudentForm.existingUserId) {
+          alert('Vui lòng chọn sinh viên cần thêm vào lớp!');
+          return;
+        }
+        await addClassStudent(activeClassId, { ma_nguoi_dung: addStudentForm.existingUserId });
+      } else {
+        await addClassStudent(activeClassId, {
+          ho_ten: addStudentForm.ho_ten,
+          email: addStudentForm.email
+        });
+      }
+      setIsAddStudentModalOpen(false);
+      alert(`Đã thêm sinh viên vào lớp ${activeClassId} thành công!`);
+    } catch (err) {
+      alert(`Lỗi thêm sinh viên: ${err.message}`);
     } finally {
       setSubmitting(false);
     }
@@ -553,6 +796,7 @@ export default function ClassroomPortalView() {
     try {
       setSubmitting(true);
       const payload = {
+        ma_lop: activeClassId,
         ten_mon_hoc: `Môn: ${currentClassInfo.ten_mon_hoc} • ${currentClassInfo.ten_lop}`,
         ma_giang_vien: 'u-gv-01',
         topics: formattedTopics
@@ -711,113 +955,352 @@ export default function ClassroomPortalView() {
     }
   };
 
+  const isStudentInActiveClass = !isLecturer && currentUser
+    ? (Array.isArray(currentUser.danh_sach_lop) && currentUser.danh_sach_lop.includes(activeClassId))
+    : true;
+  const studentProjectInClass = studentProject && (studentProject.ma_lop || '21DTHC5') === activeClassId ? studentProject : null;
+  const hasEnrolledInThisClass = Boolean(studentProjectInClass);
+
   return (
     <div className="classroom-portal-container" style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '36px' }}>
 
-      {/* =====================================================================
-          1. HEADER BANNER (GVPTMH: TỐI GIẢN HỌC THUẬT · SV: THÂN THIỆN)
-         ===================================================================== */}
-      <div
-        data-tour-id="tour-class-selector"
-        style={{
-          background: 'var(--surface-raised)',
-          border: '1px solid var(--border)',
-          borderTop: isLecturer ? '1px solid var(--border)' : '3px solid #2563eb',
-          borderRadius: '12px',
-          padding: isLecturer ? '16px 20px' : '16px 22px',
-          boxShadow: '0 1px 3px rgba(0, 0, 0, 0.03)'
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '12px'
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0 }}>
-            {!isLecturer && chibiMode && (
-              <img
-                src={hasEnrolledProject ? CHIBI_ASSETS.characters.coding : CHIBI_ASSETS.characters.chiaTask}
-                alt="Portal Mascot"
-                style={{
-                  width: '48px',
-                  height: '48px',
-                  objectFit: 'contain',
-                  background: '#eff6ff',
-                  borderRadius: '10px',
-                  padding: '4px',
-                  border: '1px solid #bfdbfe',
-                  flexShrink: 0
-                }}
-              />
-            )}
+      {classroomViewMode === 'classes' ? (
+        /* =====================================================================
+           TẦNG 1: MÀN HÌNH CHỌN CÁC Ô LỚP HỌC PHẦN (GVPTMH & SINH VIÊN)
+           ===================================================================== */
+        <>
+          <div className="class-selection-header" data-tour-id="tour-class-selector">
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                {!isLecturer && (
-                  <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: '10.5px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px' }}>
-                    SINH VIÊN
-                  </span>
-                )}
-                <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 800, color: 'var(--text)', letterSpacing: '-0.2px' }}>
-                  {currentClassInfo.ten_lop}
-                </h2>
-                <span style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>
-                  &bull; {currentClassInfo.ten_mon_hoc} &bull; {currentClassInfo.hoc_ky}
+                <span
+                  style={{
+                    background: isLecturer ? '#f3e8ff' : '#eff6ff',
+                    color: isLecturer ? '#6d28d9' : '#1d4ed8',
+                    border: isLecturer ? '1px solid #ddd6fe' : '1px solid #bfdbfe',
+                    fontSize: '10.5px',
+                    fontWeight: 800,
+                    padding: '2px 9px',
+                    borderRadius: '999px'
+                  }}
+                >
+                  {isLecturer ? 'GIẢNG VIÊN PHỤ TRÁCH' : (currentUser ? 'SINH VIÊN' : 'KHÁCH XEM MẪU')}
                 </span>
+                <h2 style={{ margin: 0, fontSize: '18.5px', fontWeight: 800, color: 'var(--text)', letterSpacing: '-0.2px' }}>
+                  🏫 Chọn Lớp Học Phần
+                </h2>
               </div>
-              <div style={{ fontSize: '12px', color: 'var(--text-subtle)', marginTop: '3px' }}>
-                GVHD: <strong style={{ color: 'var(--text)' }}>ThS. Bùi Phú Khuyên</strong> &bull; Sĩ số: <strong style={{ color: 'var(--text)' }}>{students.length} SV</strong>
-              </div>
+              <p style={{ margin: '4px 0 0 0', fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                {isLecturer
+                  ? 'Chọn một ô lớp bên dưới để xem chi tiết đề tài, nhóm thực hiện và quản lý sinh viên. Bạn có thể tăng/giảm số buổi đã học ngay trên từng ô lớp.'
+                  : 'Chọn lớp học phần để xem danh sách đề tài, nhóm thực hiện hoặc đăng ký đề tài.'}
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+              <input
+                type="text"
+                className="form-control"
+                placeholder="Tìm mã lớp, môn học, học kỳ..."
+                value={classSearch}
+                onChange={e => setClassSearch(e.target.value)}
+                style={{ width: '230px', maxWidth: '100%', padding: '6px 11px', fontSize: '12.5px' }}
+              />
+              {isLecturer && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleOpenCreateClassModal}
+                  style={{ fontWeight: 700, padding: '7px 14px' }}
+                >
+                  + Tạo Lớp mới
+                </button>
+              )}
             </div>
           </div>
 
-          {/* Chọn Lớp & Tác vụ cấp lớp cho Giảng viên */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <select
-              value={activeClassId}
-              onChange={e => setActiveClassId(e.target.value)}
+          {filteredClasses.length === 0 ? (
+            <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: '12px', padding: '36px', textAlign: 'center', color: 'var(--text-muted)' }}>
+              Không tìm thấy lớp học phần nào phù hợp.
+            </div>
+          ) : (
+            <div className="class-grid">
+              {filteredClasses.map(cls => {
+                const soSinhVien = Number(cls.so_sinh_vien || 0);
+                const siSoDuKien = Number(cls.si_so_du_kien || 0);
+                const displayStudentCount = cls.so_luong_hoc_sinh !== undefined
+                  ? Number(cls.so_luong_hoc_sinh)
+                  : (soSinhVien > 0 ? soSinhVien : siSoDuKien);
+                const daHoc = Number(cls.so_buoi_da_hoc || 0);
+                const tongBuoi = Math.max(1, Number(cls.tong_so_buoi || 15));
+                const sessionPct = Math.min(100, Math.round((daHoc / tongBuoi) * 100));
+                const isMyClass = !isLecturer && Array.isArray(currentUser?.danh_sach_lop) && currentUser.danh_sach_lop.includes(cls.ma_lop);
+
+                return (
+                  <div
+                    key={cls.ma_lop}
+                    className={`class-card ${isMyClass ? 'is-mine' : ''}`}
+                    onClick={() => enterClassDetail(cls.ma_lop)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        enterClassDetail(cls.ma_lop);
+                      }
+                    }}
+                  >
+                    <div>
+                      <div className="class-card-top">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                          <span className="class-code-pill">{cls.ma_lop}</span>
+                          {isMyClass && <span className="class-mine-pill">✓ Lớp của bạn</span>}
+                        </div>
+                        {isLecturer && (
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <button
+                              type="button"
+                              className="class-icon-btn"
+                              title="Chỉnh sửa thông tin lớp"
+                              onClick={(e) => handleOpenEditClassModal(cls, e)}
+                            >
+                              ✏️
+                            </button>
+                            {cls.ma_lop !== '21DTHC5' && (
+                              <button
+                                type="button"
+                                className="class-icon-btn danger"
+                                title="Xóa lớp học phần"
+                                onClick={(e) => handleDeleteClassClick(cls, e)}
+                              >
+                                🗑️
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <h3 className="class-card-title">{cls.ten_lop}</h3>
+                      <div className="class-card-sub">
+                        {cls.ten_mon_hoc} &bull; {cls.hoc_ky}
+                      </div>
+                    </div>
+
+                    {/* 2 Ô CHỈ SỐ BẮT BUỘC: SỐ LƯỢNG HỌC SINH & SỐ BUỔI ĐÃ HỌC */}
+                    <div className="class-metrics-row">
+                      <div className="class-metric-box">
+                        <span className="class-metric-label">👥 Số lượng học sinh</span>
+                        <div className="class-metric-value-row">
+                          <span className="class-metric-value">{displayStudentCount} SV</span>
+                          {soSinhVien === 0 && siSoDuKien > 0 && (
+                            <span style={{ fontSize: '10.5px', color: 'var(--text-subtle)' }}>Dự kiến</span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="class-metric-box">
+                        <span className="class-metric-label">📅 Số buổi đã học</span>
+                        <div className="class-metric-value-row">
+                          <span className="class-metric-value" style={{ color: '#1d4ed8' }}>
+                            {daHoc}/{tongBuoi} <span style={{ fontSize: '11.5px', fontWeight: 600 }}>buổi</span>
+                          </span>
+                          {isLecturer && (
+                            <div className="session-stepper" onClick={e => e.stopPropagation()}>
+                              <button
+                                type="button"
+                                className="session-step-btn"
+                                title="Giảm 1 buổi"
+                                disabled={daHoc <= 0}
+                                onClick={(e) => handleStepSession(cls, -1, e)}
+                              >
+                                -
+                              </button>
+                              <button
+                                type="button"
+                                className="session-step-btn"
+                                title="Tăng 1 buổi"
+                                disabled={daHoc >= tongBuoi}
+                                onClick={(e) => handleStepSession(cls, 1, e)}
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="class-session-bar">
+                          <div className="class-session-bar-fill" style={{ width: `${sessionPct}%` }} />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="class-card-stats">
+                      <span>
+                        <strong style={{ color: 'var(--text)' }}>{cls.so_de_tai || 0}</strong> đề tài &bull;{' '}
+                        <strong style={{ color: '#15803d' }}>{cls.so_nhom_dang_lam || 0}</strong> nhóm đang làm
+                      </span>
+                      <span>
+                        Tiến độ TB: <strong style={{ color: 'var(--text)' }}>{cls.tien_do_tb || 0}%</strong>
+                      </span>
+                    </div>
+
+                    <div className="class-card-footer">
+                      <span style={{ fontSize: '11.5px', color: 'var(--text-subtle)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {cls.mo_ta || 'Bấm để mở chi tiết lớp học phần'}
+                      </span>
+                      <span style={{ fontSize: '12.5px', fontWeight: 700, color: '#2563eb', whiteSpace: 'nowrap' }}>
+                        Vào chi tiết &rarr;
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        /* =====================================================================
+           TẦNG 2: CHI TIẾT LỚP HỌC PHẦN ĐÃ CHỌN
+           ===================================================================== */
+        <>
+          {/* 1. HEADER BANNER (CÓ NÚT QUAY LẠI DANH SÁCH LỚP) */}
+          <div
+            data-tour-id="tour-class-selector"
+            style={{
+              background: 'var(--surface-raised)',
+              border: '1px solid var(--border)',
+              borderTop: isLecturer ? '1px solid var(--border)' : '3px solid #2563eb',
+              borderRadius: '12px',
+              padding: isLecturer ? '16px 20px' : '16px 22px',
+              boxShadow: '0 1px 3px rgba(0, 0, 0, 0.03)'
+            }}
+          >
+            <div
               style={{
-                background: 'var(--surface)',
-                color: 'var(--text)',
-                border: '1px solid var(--border)',
-                borderRadius: '8px',
-                padding: '6px 10px',
-                fontSize: '12.5px',
-                fontWeight: 600,
-                cursor: 'pointer'
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '12px'
               }}
             >
-              {classes.map(c => (
-                <option key={c.ma_lop} value={c.ma_lop}>
-                  {c.ten_lop} ({c.hoc_ky})
-                </option>
-              ))}
-            </select>
-
-            {isLecturer && (
-              <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flexWrap: 'wrap' }}>
                 <button
+                  type="button"
                   className="btn btn-outline btn-sm"
-                  onClick={() => setIsCreateClassModalOpen(true)}
-                  style={{ fontWeight: 600 }}
+                  onClick={backToClassList}
+                  style={{ fontWeight: 700, background: 'var(--surface)', borderColor: 'var(--border)' }}
                 >
-                  + Tạo Lớp
+                  &larr; Danh sách Lớp
                 </button>
-                <button
-                  className="btn btn-primary btn-sm"
-                  data-tour-id="tour-gv-add-topics"
-                  onClick={() => setIsCreateTopicModalOpen(true)}
-                  style={{ fontWeight: 700 }}
+
+                {!isLecturer && chibiMode && (
+                  <img
+                    src={hasEnrolledInThisClass ? CHIBI_ASSETS.characters.coding : CHIBI_ASSETS.characters.chiaTask}
+                    alt="Portal Mascot"
+                    style={{
+                      width: '44px',
+                      height: '44px',
+                      objectFit: 'contain',
+                      background: '#eff6ff',
+                      borderRadius: '10px',
+                      padding: '4px',
+                      border: '1px solid #bfdbfe',
+                      flexShrink: 0
+                    }}
+                  />
+                )}
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    {!isLecturer && (
+                      <span style={{ background: '#eff6ff', color: '#1d4ed8', border: '1px solid #bfdbfe', fontSize: '10.5px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px' }}>
+                        SINH VIÊN
+                      </span>
+                    )}
+                    <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 800, color: 'var(--text)', letterSpacing: '-0.2px' }}>
+                      {currentClassInfo.ten_lop}
+                    </h2>
+                    <span style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                      &bull; {currentClassInfo.ten_mon_hoc} &bull; {currentClassInfo.hoc_ky}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '12px', color: 'var(--text-subtle)', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                    <span>GVHD: <strong style={{ color: 'var(--text)' }}>ThS. Bùi Phú Khuyên</strong></span>
+                    <span>&bull; Sĩ số: <strong style={{ color: 'var(--text)' }}>{students.length || currentClassInfo.so_luong_hoc_sinh || 0} SV</strong></span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      &bull; Đã học:{' '}
+                      <strong style={{ color: '#1d4ed8' }}>
+                        {currentClassInfo.so_buoi_da_hoc || 0}/{currentClassInfo.tong_so_buoi || 15} buổi
+                      </strong>
+                      {isLecturer && (
+                        <span className="session-stepper">
+                          <button
+                            type="button"
+                            className="session-step-btn"
+                            title="Giảm 1 buổi"
+                            disabled={(currentClassInfo.so_buoi_da_hoc || 0) <= 0}
+                            onClick={(e) => handleStepSession(currentClassInfo, -1, e)}
+                          >
+                            -
+                          </button>
+                          <button
+                            type="button"
+                            className="session-step-btn"
+                            title="Tăng 1 buổi"
+                            disabled={(currentClassInfo.so_buoi_da_hoc || 0) >= (currentClassInfo.tong_so_buoi || 15)}
+                            onClick={(e) => handleStepSession(currentClassInfo, 1, e)}
+                          >
+                            +
+                          </button>
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Chuyển nhanh lớp & Tác vụ cấp lớp cho Giảng viên */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <select
+                  value={activeClassId}
+                  onChange={e => setActiveClassId(e.target.value)}
+                  style={{
+                    background: 'var(--surface)',
+                    color: 'var(--text)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '8px',
+                    padding: '6px 10px',
+                    fontSize: '12.5px',
+                    fontWeight: 600,
+                    cursor: 'pointer'
+                  }}
                 >
-                  + Thêm Đề tài
-                </button>
-              </>
-            )}
-          </div>
-        </div>
+                  {classes.map(c => (
+                    <option key={c.ma_lop} value={c.ma_lop}>
+                      {c.ten_lop} ({c.so_buoi_da_hoc || 0}/{c.tong_so_buoi || 15} buổi)
+                    </option>
+                  ))}
+                </select>
+
+                {isLecturer && (
+                  <>
+                    <button
+                      className="btn btn-outline btn-sm"
+                      onClick={handleOpenCreateClassModal}
+                      style={{ fontWeight: 600 }}
+                    >
+                      + Tạo Lớp
+                    </button>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      data-tour-id="tour-gv-add-topics"
+                      onClick={() => setIsCreateTopicModalOpen(true)}
+                      style={{ fontWeight: 700 }}
+                    >
+                      + Thêm Đề tài
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
 
         {/* 1 DÒNG TÓM TẮT SỐ LIỆU TOÀN LỚP (THAY THẾ 4 Ô KPI TO) */}
         {isLecturer && (
@@ -846,22 +1329,27 @@ export default function ClassroomPortalView() {
             </div>
 
             {unassignedStudents.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => setLecturerFilter('unassigned_sv')}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  padding: 0,
-                  fontSize: '12px',
-                  fontWeight: 600,
-                  color: '#b45309',
-                  cursor: 'pointer',
-                  textDecoration: 'underline'
-                }}
-              >
-                {unassignedStudents.length}/{students.length} SV chưa có nhóm
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => setLecturerFilter('unassigned_sv')}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    padding: 0,
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    color: '#b45309',
+                    cursor: 'pointer',
+                    textDecoration: 'underline',
+                    textAlign: 'right'
+                  }}
+                >
+                  Chưa có nhóm ({unassignedStudents.length}/{students.length}):{' '}
+                  {unassignedStudents.slice(0, 3).map(s => s.ho_ten).join(', ')}
+                  {unassignedStudents.length > 3 ? ` +${unassignedStudents.length - 3} SV` : ''}
+                </button>
+              </div>
             ) : (
               <span style={{ fontSize: '12px', fontWeight: 600, color: '#15803d' }}>
                 100% SV đã có nhóm
@@ -917,6 +1405,13 @@ export default function ClassroomPortalView() {
                 Còn trống ({openTopics.length})
               </button>
               <button
+                className={`tab-btn ${lecturerFilter === 'all_sv' ? 'active' : ''}`}
+                onClick={() => setLecturerFilter('all_sv')}
+                style={{ padding: '5px 11px', fontSize: '12px', fontWeight: 600 }}
+              >
+                Danh sách SV ({students.length})
+              </button>
+              <button
                 className={`tab-btn ${lecturerFilter === 'unassigned_sv' ? 'active' : ''}`}
                 onClick={() => setLecturerFilter('unassigned_sv')}
                 style={{ padding: '5px 11px', fontSize: '12px', fontWeight: 600 }}
@@ -925,47 +1420,126 @@ export default function ClassroomPortalView() {
               </button>
             </div>
 
-            <input
-              type="text"
-              className="form-control"
-              placeholder={lecturerFilter === 'unassigned_sv' ? 'Tìm tên hoặc email SV...' : 'Tìm đề tài, nhóm, trưởng nhóm...'}
-              value={lecturerSearch}
-              onChange={e => setLecturerSearch(e.target.value)}
-              style={{ width: '240px', maxWidth: '100%', padding: '5px 10px', fontSize: '12.5px' }}
-            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {(lecturerFilter === 'all_sv' || lecturerFilter === 'unassigned_sv') && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={handleOpenAddStudentModal}
+                  style={{ fontSize: '11.5px', fontWeight: 700, padding: '5px 10px' }}
+                >
+                  + Thêm Sinh viên
+                </button>
+              )}
+
+              {(lecturerFilter === 'all_sv' || lecturerFilter === 'unassigned_sv') && unassignedStudents.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => handleOpenAssignModal(unassignedStudents.map(s => s.ma_nguoi_dung), groupsWithOpenSlots.length > 0 ? 'existing' : 'new')}
+                  style={{ fontSize: '11.5px', fontWeight: 700, padding: '5px 10px' }}
+                >
+                  👥 Xếp nhóm cho {unassignedStudents.length} SV chưa nhóm
+                </button>
+              )}
+
+              <input
+                type="text"
+                className="form-control"
+                placeholder={(lecturerFilter === 'all_sv' || lecturerFilter === 'unassigned_sv') ? 'Tìm tên, email hoặc nhóm SV...' : 'Tìm đề tài, nhóm, trưởng nhóm...'}
+                value={lecturerSearch}
+                onChange={e => setLecturerSearch(e.target.value)}
+                style={{ width: '230px', maxWidth: '100%', padding: '5px 10px', fontSize: '12.5px' }}
+              />
+            </div>
           </div>
 
           <div style={{ overflowX: 'auto' }}>
-            {lecturerFilter === 'unassigned_sv' ? (
+            {(lecturerFilter === 'all_sv' || lecturerFilter === 'unassigned_sv') ? (
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--border)', textAlign: 'left', color: 'var(--text-muted)', fontSize: '11.5px', textTransform: 'uppercase' }}>
                     <th style={{ padding: '10px 14px', width: '48px' }}>#</th>
                     <th style={{ padding: '10px 14px' }}>Họ và tên</th>
                     <th style={{ padding: '10px 14px' }}>Email</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right' }}>Trạng thái</th>
+                    <th style={{ padding: '10px 14px' }}>Nhóm &amp; Đề tài</th>
+                    <th style={{ padding: '10px 14px', width: '140px' }}>Trạng thái</th>
+                    <th style={{ padding: '10px 14px', width: '120px', textAlign: 'right' }}>Thao tác</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredUnassignedStudents.length === 0 ? (
+                  {filteredLecturerStudents.length === 0 ? (
                     <tr>
-                      <td colSpan="4" style={{ padding: '28px', textAlign: 'center', color: 'var(--text-subtle)' }}>
-                        {unassignedStudents.length === 0
+                      <td colSpan="6" style={{ padding: '28px', textAlign: 'center', color: 'var(--text-subtle)' }}>
+                        {lecturerFilter === 'unassigned_sv' && unassignedStudents.length === 0
                           ? 'Tất cả sinh viên trong lớp đều đã tham gia nhóm.'
                           : 'Không tìm thấy sinh viên phù hợp.'}
                       </td>
                     </tr>
                   ) : (
-                    filteredUnassignedStudents.map((sv, idx) => (
-                      <tr key={sv.ma_nguoi_dung} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
-                        <td style={{ padding: '10px 14px', color: 'var(--text-subtle)' }}>{idx + 1}</td>
-                        <td style={{ padding: '10px 14px', fontWeight: 600, color: 'var(--text)' }}>{sv.ho_ten}</td>
-                        <td style={{ padding: '10px 14px', color: 'var(--text-muted)' }}>{sv.email}</td>
-                        <td style={{ padding: '10px 14px', textAlign: 'right', color: '#b45309', fontSize: '12px', fontWeight: 600 }}>
-                          Chưa có nhóm
-                        </td>
-                      </tr>
-                    ))
+                    filteredLecturerStudents.map((sv, idx) => {
+                      const info = assignedStudentMap[sv.ma_nguoi_dung];
+                      const targetTopic = info?.ma_do_an ? topics.find(t => t.ma_do_an === info.ma_do_an) : null;
+                      return (
+                        <tr key={sv.ma_nguoi_dung} style={{ borderBottom: '1px solid var(--border-subtle)', background: !info ? '#fffbeb' : undefined }}>
+                          <td style={{ padding: '10px 14px', color: 'var(--text-subtle)' }}>{idx + 1}</td>
+                          <td style={{ padding: '10px 14px', fontWeight: 600, color: 'var(--text)' }}>{sv.ho_ten}</td>
+                          <td style={{ padding: '10px 14px', color: 'var(--text-muted)' }}>{sv.email}</td>
+                          <td style={{ padding: '10px 14px', maxWidth: '300px' }}>
+                            {info ? (
+                              <div
+                                onClick={() => targetTopic && setDetailTopicModal(targetTopic)}
+                                style={{ cursor: targetTopic ? 'pointer' : 'default' }}
+                                title={targetTopic ? 'Bấm để xem chi tiết nhóm và đề tài' : undefined}
+                              >
+                                <div style={{ fontWeight: 600, color: '#2563eb', fontSize: '12.5px' }}>
+                                  {info.ten_nhom} <span style={{ color: 'var(--text-muted)', fontWeight: 500 }}>({info.vai_tro})</span>
+                                </div>
+                                <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {info.ten_do_an}
+                                </div>
+                              </div>
+                            ) : (
+                              <span style={{ color: 'var(--text-subtle)' }}>—</span>
+                            )}
+                          </td>
+                          <td style={{ padding: '10px 14px', whiteSpace: 'nowrap' }}>
+                            {info ? (
+                              <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#15803d', background: '#dcfce7', padding: '2px 8px', borderRadius: '999px' }}>
+                                Đã có nhóm
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#b45309', background: '#fef3c7', padding: '2px 8px', borderRadius: '999px' }}>
+                                Chưa có nhóm
+                              </span>
+                            )}
+                          </td>
+                          <td style={{ padding: '10px 14px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            {!info ? (
+                              <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                onClick={() => handleOpenAssignModal([sv.ma_nguoi_dung])}
+                                style={{ fontSize: '11.5px', padding: '4px 10px', fontWeight: 600, color: '#2563eb', borderColor: '#93c5fd', background: '#eff6ff' }}
+                              >
+                                + Xếp nhóm
+                              </button>
+                            ) : (
+                              targetTopic && (
+                                <button
+                                  type="button"
+                                  className="btn btn-outline btn-sm"
+                                  onClick={() => setDetailTopicModal(targetTopic)}
+                                  style={{ fontSize: '11.5px', padding: '4px 10px' }}
+                                >
+                                  Xem nhóm
+                                </button>
+                              )
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1086,7 +1660,7 @@ export default function ClassroomPortalView() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
 
           {/* KHỐI 1: VIỆC CỦA BẠN LÚC NÀY */}
-          {hasEnrolledProject ? (
+          {hasEnrolledInThisClass ? (
             <div
               data-tour-id="tour-sv-status-card"
               style={{
@@ -1112,34 +1686,69 @@ export default function ClassroomPortalView() {
                     {currentUser?.vai_tro_trong_nhom === 'nhom_truong' ? '⭐ Nhóm trưởng' : 'Thành viên'}
                   </span>
                   <span style={{ background: '#f0fdf4', color: '#15803d', border: '1px solid #bbf7d0', fontSize: '11px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px' }}>
-                    Tiến độ: {Number(studentProject.tien_do_tong || 0).toFixed(0)}%
+                    Tiến độ: {Number(studentProjectInClass.tien_do_tong || 0).toFixed(0)}%
                   </span>
                 </div>
 
                 <h3 style={{ margin: '0 0 4px 0', fontSize: '17px', fontWeight: 700, color: 'var(--text)', lineHeight: 1.35 }}>
-                  {studentProject.ten_do_an}
+                  {studentProjectInClass.ten_do_an}
                 </h3>
                 <div style={{ fontSize: '12.5px', color: '#2563eb', fontWeight: 600 }}>
-                  {studentProject.ten_nhom}
+                  {studentProjectInClass.ten_nhom}
                 </div>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <button
                   className="btn btn-outline btn-sm"
-                  onClick={() => enterWorkspace(studentProject.ma_do_an, 'github')}
+                  onClick={() => enterWorkspace(studentProjectInClass.ma_do_an, 'github')}
                   style={{ fontWeight: 700, padding: '8px 12px' }}
                 >
                   🐙 GitHub Nhóm
                 </button>
                 <button
                   className="btn btn-primary"
-                  onClick={() => enterWorkspace(studentProject.ma_do_an, 'kanban')}
+                  onClick={() => enterWorkspace(studentProjectInClass.ma_do_an, 'kanban')}
                   style={{ background: '#2563eb', borderColor: '#2563eb', fontWeight: 700, padding: '8px 16px' }}
                 >
                   🚀 Vào Bảng việc Kanban &rarr;
                 </button>
               </div>
+            </div>
+          ) : !isStudentInActiveClass ? (
+            <div
+              data-tour-id="tour-sv-status-card"
+              style={{
+                background: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderLeft: '4px solid #64748b',
+                borderRadius: '12px',
+                padding: '16px 20px',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '12px'
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '13.5px', fontWeight: 700, color: 'var(--text)' }}>
+                  👀 Bạn đang xem thông tin lớp {currentClassInfo.ten_lop}
+                </div>
+                <div style={{ fontSize: '12.5px', color: 'var(--text-muted)', marginTop: '3px' }}>
+                  Tài khoản của bạn hiện thuộc lớp{' '}
+                  <strong>{currentUser?.danh_sach_lop?.join(', ') || 'chưa phân lớp'}</strong>. Bạn có thể tham khảo đề tài ở lớp này hoặc quay lại lớp của mình để đăng ký.
+                </div>
+              </div>
+              {currentUser?.danh_sach_lop?.[0] && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => enterClassDetail(currentUser.danh_sach_lop[0])}
+                >
+                  Về lớp {currentUser.danh_sach_lop[0]} &rarr;
+                </button>
+              )}
             </div>
           ) : (
             <div
@@ -1306,7 +1915,7 @@ export default function ClassroomPortalView() {
                           >
                             {isMyProject ? '🚀 Vào Kanban →' : '👀 Xem nhóm →'}
                           </button>
-                        ) : !hasEnrolledProject ? (
+                        ) : (!hasEnrolledProject && isStudentInActiveClass) ? (
                           <button
                             className="btn btn-primary btn-sm"
                             onClick={() => isSolo ? handleOpenSoloConfirm(t) : handleOpenTeamModal(t)}
@@ -1323,7 +1932,7 @@ export default function ClassroomPortalView() {
                           </button>
                         ) : (
                           <span style={{ flex: 1, textAlign: 'right', fontSize: '11px', color: 'var(--text-subtle)' }}>
-                            Chờ SV khác chọn
+                            {isStudentInActiveClass ? 'Chờ SV khác chọn' : 'Chỉ xem'}
                           </span>
                         )}
                       </div>
@@ -1334,48 +1943,100 @@ export default function ClassroomPortalView() {
           </div>
         </div>
       )}
+        </>
+      )}
 
       {/* =====================================================================
-          MODAL A: TẠO LỚP MÔN HỌC MỚI (DÀNH CHO GVPTMH)
+          MODAL A: TẠO / CHỈNH SỬA LỚP MÔN HỌC (DÀNH CHO GVPTMH)
          ===================================================================== */}
       {isCreateClassModalOpen && (
-        <div className="modal-backdrop open" onClick={() => setIsCreateClassModalOpen(false)}>
-          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+        <div className="modal-backdrop open" onClick={() => { setIsCreateClassModalOpen(false); setEditingClass(null); }}>
+          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px' }}>
             <div className="modal-header">
-              <h3>🏫 Giảng viên Tạo Lớp Môn học Mới</h3>
-              <button className="drawer-close-btn" onClick={() => setIsCreateClassModalOpen(false)}>✕</button>
+              <h3>{editingClass ? `✏️ Chỉnh sửa Lớp ${editingClass.ma_lop}` : '🏫 Giảng viên Tạo Lớp Môn học Mới'}</h3>
+              <button className="drawer-close-btn" onClick={() => { setIsCreateClassModalOpen(false); setEditingClass(null); }}>✕</button>
             </div>
             <form onSubmit={handleCreateClassSubmit}>
               <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <div className="form-group">
-                  <label className="form-label">Mã lớp học phần (*)</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="Ví dụ: 21DTHC6 hoặc 22DTHE9"
-                    value={classForm.ma_lop}
-                    onChange={e => setClassForm(prev => ({ ...prev, ma_lop: e.target.value }))}
-                    required
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div className="form-group">
+                    <label className="form-label">Mã lớp học phần (*)</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      placeholder="Ví dụ: 21DTHC6"
+                      value={classForm.ma_lop}
+                      onChange={e => setClassForm(prev => ({ ...prev, ma_lop: e.target.value }))}
+                      disabled={Boolean(editingClass)}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Tên lớp hiển thị</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      placeholder="VD: Lớp 21DTHC6 - CNPM"
+                      value={classForm.ten_lop}
+                      onChange={e => setClassForm(prev => ({ ...prev, ten_lop: e.target.value }))}
+                    />
+                  </div>
                 </div>
-                <div className="form-group">
-                  <label className="form-label">Tên môn học</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={classForm.ten_mon_hoc}
-                    onChange={e => setClassForm(prev => ({ ...prev, ten_mon_hoc: e.target.value }))}
-                    required
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div className="form-group">
+                    <label className="form-label">Tên môn học</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={classForm.ten_mon_hoc}
+                      onChange={e => setClassForm(prev => ({ ...prev, ten_mon_hoc: e.target.value }))}
+                      required
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Học kỳ / Niên khóa</label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={classForm.hoc_ky}
+                      onChange={e => setClassForm(prev => ({ ...prev, hoc_ky: e.target.value }))}
+                    />
+                  </div>
                 </div>
-                <div className="form-group">
-                  <label className="form-label">Học kỳ / Niên khóa</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={classForm.hoc_ky}
-                    onChange={e => setClassForm(prev => ({ ...prev, hoc_ky: e.target.value }))}
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '10px' }}>
+                  <div className="form-group">
+                    <label className="form-label">Số buổi đã học</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max={Math.max(1, Number(classForm.tong_so_buoi) || 15)}
+                      className="form-input"
+                      value={classForm.so_buoi_da_hoc}
+                      onChange={e => setClassForm(prev => ({ ...prev, so_buoi_da_hoc: e.target.value }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Tổng số buổi</label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="60"
+                      className="form-input"
+                      value={classForm.tong_so_buoi}
+                      onChange={e => setClassForm(prev => ({ ...prev, tong_so_buoi: e.target.value }))}
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label className="form-label">Sĩ số dự kiến</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="300"
+                      className="form-input"
+                      value={classForm.si_so_du_kien}
+                      onChange={e => setClassForm(prev => ({ ...prev, si_so_du_kien: e.target.value }))}
+                    />
+                  </div>
                 </div>
                 <div className="form-group">
                   <label className="form-label">Mô tả lớp học phần</label>
@@ -1389,11 +2050,99 @@ export default function ClassroomPortalView() {
                 </div>
               </div>
               <div className="modal-footer">
-                <button type="button" className="btn btn-outline" onClick={() => setIsCreateClassModalOpen(false)}>
+                <button type="button" className="btn btn-outline" onClick={() => { setIsCreateClassModalOpen(false); setEditingClass(null); }}>
                   Hủy bỏ
                 </button>
                 <button type="submit" className="btn btn-primary" disabled={submitting}>
-                  {submitting ? 'Đang tạo...' : '+ Hoàn tất Tạo Lớp'}
+                  {submitting ? 'Đang lưu...' : (editingClass ? '💾 Lưu thay đổi' : '+ Hoàn tất Tạo Lớp')}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* =====================================================================
+          MODAL A2: THÊM SINH VIÊN VÀO LỚP HỌC PHẦN (GVPTMH)
+         ===================================================================== */}
+      {isAddStudentModalOpen && (
+        <div className="modal-backdrop open" onClick={() => setIsAddStudentModalOpen(false)}>
+          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
+            <div className="modal-header">
+              <h3>👤 Thêm Sinh viên vào Lớp {activeClassId}</h3>
+              <button className="drawer-close-btn" onClick={() => setIsAddStudentModalOpen(false)}>✕</button>
+            </div>
+            <form onSubmit={handleAddStudentSubmit}>
+              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', gap: '8px' }}>
+                  <button
+                    type="button"
+                    className={`tab-btn ${addStudentMode === 'new' ? 'active' : ''}`}
+                    onClick={() => setAddStudentMode('new')}
+                    style={{ flex: 1, fontSize: '12px', padding: '6px 10px' }}
+                  >
+                    + Tạo Sinh viên mới
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${addStudentMode === 'existing' ? 'active' : ''}`}
+                    disabled={studentsNotInClass.length === 0}
+                    onClick={() => setAddStudentMode('existing')}
+                    style={{ flex: 1, fontSize: '12px', padding: '6px 10px', opacity: studentsNotInClass.length === 0 ? 0.5 : 1 }}
+                  >
+                    Chọn SV có sẵn ({studentsNotInClass.length})
+                  </button>
+                </div>
+
+                {addStudentMode === 'existing' && studentsNotInClass.length > 0 ? (
+                  <div className="form-group">
+                    <label className="form-label">Chọn sinh viên chưa vào lớp {activeClassId}</label>
+                    <select
+                      className="form-select"
+                      value={addStudentForm.existingUserId}
+                      onChange={e => setAddStudentForm(prev => ({ ...prev, existingUserId: e.target.value }))}
+                      required
+                    >
+                      {studentsNotInClass.map(sv => (
+                        <option key={sv.ma_nguoi_dung} value={sv.ma_nguoi_dung}>
+                          {sv.ho_ten} ({sv.email})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <>
+                    <div className="form-group">
+                      <label className="form-label">Họ và tên sinh viên (*)</label>
+                      <input
+                        type="text"
+                        className="form-input"
+                        placeholder="Ví dụ: Nguyễn Văn An"
+                        value={addStudentForm.ho_ten}
+                        onChange={e => setAddStudentForm(prev => ({ ...prev, ho_ten: e.target.value }))}
+                        required
+                      />
+                    </div>
+                    <div className="form-group">
+                      <label className="form-label">Email sinh viên (*)</label>
+                      <input
+                        type="email"
+                        className="form-input"
+                        placeholder="Ví dụ: 2280603001@gmail.com"
+                        value={addStudentForm.email}
+                        onChange={e => setAddStudentForm(prev => ({ ...prev, email: e.target.value }))}
+                        required
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+              <div className="modal-footer">
+                <button type="button" className="btn btn-outline" onClick={() => setIsAddStudentModalOpen(false)}>
+                  Hủy bỏ
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={submitting}>
+                  {submitting ? 'Đang thêm...' : '+ Thêm vào lớp'}
                 </button>
               </div>
             </form>
@@ -2236,6 +2985,277 @@ export default function ClassroomPortalView() {
                 )}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* =====================================================================
+          MODAL F: HỘP THOẠI XẾP NHÓM CHO SINH VIÊN CHƯA CÓ NHÓM (GVPTMH)
+         ===================================================================== */}
+      {assignModalOpen && (
+        <div className="modal-backdrop open" onClick={() => setAssignModalOpen(false)}>
+          <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '620px' }}>
+            <div className="modal-header">
+              <h3>👥 Xếp nhóm cho Sinh viên chưa có nhóm</h3>
+              <button className="drawer-close-btn" onClick={() => setAssignModalOpen(false)}>✕</button>
+            </div>
+
+            <form onSubmit={handleAssignSubmit}>
+              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px', maxHeight: '65vh', overflowY: 'auto' }}>
+                {/* Bộ chuyển 2 phương án xếp nhóm */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                  <button
+                    type="button"
+                    onClick={() => setAssignMode('existing')}
+                    style={{
+                      padding: '9px 12px',
+                      borderRadius: '8px',
+                      border: assignMode === 'existing' ? '2px solid #2563eb' : '1px solid var(--border)',
+                      background: assignMode === 'existing' ? '#eff6ff' : 'var(--surface)',
+                      color: assignMode === 'existing' ? '#1d4ed8' : 'var(--text)',
+                      fontWeight: 700,
+                      fontSize: '12.5px',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ➕ Thêm vào nhóm còn chỗ ({groupsWithOpenSlots.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAssignMode('new')}
+                    style={{
+                      padding: '9px 12px',
+                      borderRadius: '8px',
+                      border: assignMode === 'new' ? '2px solid #7c3aed' : '1px solid var(--border)',
+                      background: assignMode === 'new' ? '#faf5ff' : 'var(--surface)',
+                      color: assignMode === 'new' ? '#6d28d9' : 'var(--text)',
+                      fontWeight: 700,
+                      fontSize: '12.5px',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ✨ Tạo nhóm mới từ SV chưa nhóm
+                  </button>
+                </div>
+
+                {/* Bước 1: Chọn sinh viên chưa có nhóm sẽ xếp */}
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
+                    <label className="form-label" style={{ margin: 0 }}>
+                      1. Sinh viên chưa có nhóm được chọn ({assignStudentIds.length}/{unassignedStudents.length}):
+                    </label>
+                    {unassignedStudents.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allIds = unassignedStudents.map(s => s.ma_nguoi_dung);
+                          const isAll = assignStudentIds.length === allIds.length;
+                          setAssignStudentIds(isAll ? [allIds[0]] : allIds);
+                          if (!assignNewLeaderId && allIds[0]) setAssignNewLeaderId(allIds[0]);
+                        }}
+                        style={{ background: 'transparent', border: 'none', color: '#2563eb', fontSize: '11.5px', fontWeight: 600, cursor: 'pointer', textDecoration: 'underline' }}
+                      >
+                        {assignStudentIds.length === unassignedStudents.length ? 'Chỉ giữ 1 bạn' : 'Chọn tất cả SV chưa nhóm'}
+                      </button>
+                    )}
+                  </div>
+
+                  {unassignedStudents.length === 0 ? (
+                    <div style={{ padding: '12px', borderRadius: '8px', background: '#f0fdf4', border: '1px solid #bbf7d0', fontSize: '12.5px', color: '#15803d' }}>
+                      Tất cả sinh viên trong lớp đều đã có nhóm.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '150px', overflowY: 'auto' }}>
+                      {unassignedStudents.map(sv => {
+                        const checked = assignStudentIds.includes(sv.ma_nguoi_dung);
+                        const isLeaderChoice = assignNewLeaderId === sv.ma_nguoi_dung;
+                        return (
+                          <div
+                            key={sv.ma_nguoi_dung}
+                            onClick={() => handleToggleAssignStudent(sv.ma_nguoi_dung)}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 11px',
+                              borderRadius: '8px',
+                              border: checked ? '1.5px solid #2563eb' : '1px solid var(--border)',
+                              background: checked ? '#eff6ff' : 'var(--surface)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <input type="checkbox" checked={checked} onChange={() => {}} style={{ accentColor: '#2563eb' }} />
+                              <div>
+                                <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text)' }}>{sv.ho_ten}</div>
+                                <div style={{ fontSize: '11px', color: 'var(--text-muted)' }}>{sv.email}</div>
+                              </div>
+                            </div>
+                            {assignMode === 'new' && checked && assignStudentIds.length >= 2 && (
+                              <label onClick={e => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11.5px', fontWeight: 600, color: isLeaderChoice ? '#b45309' : 'var(--text-muted)', cursor: 'pointer' }}>
+                                <input
+                                  type="radio"
+                                  name="assignLeaderRadio"
+                                  checked={isLeaderChoice}
+                                  onChange={() => setAssignNewLeaderId(sv.ma_nguoi_dung)}
+                                  style={{ accentColor: '#d97706' }}
+                                />
+                                <span>{isLeaderChoice ? 'Nhóm trưởng' : 'Làm NT'}</span>
+                              </label>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Bước 2A: Chọn nhóm đang thực hiện chưa đủ thành viên */}
+                {assignMode === 'existing' ? (
+                  <div>
+                    <label className="form-label">2. Chọn nhóm chưa đủ thành viên để thêm vào:</label>
+                    {groupsWithOpenSlots.length === 0 ? (
+                      <div style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '8px', padding: '12px', fontSize: '12.5px', color: '#92400e', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <span>Hiện tất cả các nhóm trong lớp đều đã chốt đủ thành viên.</span>
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => setAssignMode('new')}
+                            style={{ background: '#7c3aed', borderColor: '#7c3aed' }}
+                          >
+                            Chuyển sang Tạo nhóm mới &rarr;
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '190px', overflowY: 'auto' }}>
+                        {groupsWithOpenSlots.map(g => {
+                          const currentCount = g.team?.members?.length || 0;
+                          const maxCount = g.is_unlimited ? null : (Number(g.so_luong_toi_da) || 3);
+                          const remaining = maxCount === null ? Infinity : Math.max(0, maxCount - currentCount);
+                          const enoughSlot = remaining >= Math.max(1, assignStudentIds.length);
+                          const isSelected = assignTargetGroupId === g.ma_do_an;
+                          return (
+                            <label
+                              key={g.ma_do_an}
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '10px',
+                                padding: '9px 12px',
+                                borderRadius: '8px',
+                                border: isSelected ? '1.5px solid #2563eb' : '1px solid var(--border)',
+                                background: isSelected ? '#eff6ff' : 'var(--surface)',
+                                opacity: enoughSlot ? 1 : 0.55,
+                                cursor: enoughSlot ? 'pointer' : 'not-allowed'
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 }}>
+                                <input
+                                  type="radio"
+                                  name="assignExistingGroup"
+                                  checked={isSelected}
+                                  disabled={!enoughSlot}
+                                  onChange={() => setAssignTargetGroupId(g.ma_do_an)}
+                                />
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text)' }}>{g.team?.ten_nhom}</div>
+                                  <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {g.ten_do_an}
+                                  </div>
+                                </div>
+                              </div>
+                              <span style={{ fontSize: '11.5px', fontWeight: 700, color: enoughSlot ? '#15803d' : '#dc2626', whiteSpace: 'nowrap' }}>
+                                {maxCount === null ? `${currentCount}/∞ SV` : `${currentCount}/${maxCount} SV (còn ${remaining})`}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  /* Bước 2B: Tạo nhóm mới & gán vào đề tài còn trống */
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {openTopics.length === 0 ? (
+                      <div style={{ background: '#fef2f2', border: '1px solid #fecaca', borderRadius: '8px', padding: '12px', fontSize: '12.5px', color: '#b91c1c', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <span>Ngân hàng đề tài hiện không còn đề tài trống nào để tạo nhóm mới.</span>
+                        <div>
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              setAssignModalOpen(false);
+                              setIsCreateTopicModalOpen(true);
+                            }}
+                          >
+                            + Thêm Đề tài mới ngay
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="form-group">
+                          <label className="form-label">2. Chọn Đề tài còn trống để lập nhóm (*)</label>
+                          <select
+                            className="form-select"
+                            value={assignNewTopicId}
+                            onChange={e => setAssignNewTopicId(e.target.value)}
+                            required
+                          >
+                            {openTopics.map(t => {
+                              const scale = getTopicScaleInfo(t);
+                              const fits = t.is_unlimited || (Number(t.so_luong_toi_da) || 3) >= Math.max(1, assignStudentIds.length);
+                              return (
+                                <option key={t.ma_do_an} value={t.ma_do_an} disabled={!fits}>
+                                  {t.ten_do_an} [{scale.label}]{!fits ? ' (Không đủ chỗ)' : ''}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+
+                        <div className="form-group">
+                          <label className="form-label">3. Tên Nhóm mới (*)</label>
+                          <input
+                            type="text"
+                            className="form-input"
+                            value={assignNewGroupName}
+                            onChange={e => setAssignNewGroupName(e.target.value)}
+                            placeholder="Ví dụ: Nhóm Đồ án Môn học 06"
+                            required
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-footer">
+                <button type="button" className="btn btn-outline" onClick={() => setAssignModalOpen(false)}>
+                  Hủy bỏ
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={
+                    submitting ||
+                    assignStudentIds.length === 0 ||
+                    (assignMode === 'existing' && groupsWithOpenSlots.length === 0) ||
+                    (assignMode === 'new' && openTopics.length === 0)
+                  }
+                  style={{ background: assignMode === 'existing' ? '#2563eb' : '#7c3aed', borderColor: assignMode === 'existing' ? '#2563eb' : '#7c3aed' }}
+                >
+                  {submitting
+                    ? 'Đang lưu...'
+                    : (assignMode === 'existing'
+                        ? `➕ Thêm ${assignStudentIds.length} SV vào nhóm`
+                        : `🚀 Tạo nhóm (${assignStudentIds.length} SV) & Gán đề tài`)}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

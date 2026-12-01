@@ -40,6 +40,17 @@ export const apiService = {
     method: 'POST',
     body: JSON.stringify(data)
   }),
+  updateClass: (maLop, data) => request(`/classes/${encodeURIComponent(maLop)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(data)
+  }),
+  deleteClass: (maLop) => request(`/classes/${encodeURIComponent(maLop)}`, {
+    method: 'DELETE'
+  }),
+  addClassStudent: (maLop, data) => request(`/classes/${encodeURIComponent(maLop)}/students`, {
+    method: 'POST',
+    body: JSON.stringify(data)
+  }),
 
   getProject: (projectId = 'da-dacs-01') => request(`/project?projectId=${encodeURIComponent(projectId)}`),
   getUsers: (projectId = 'da-dacs-01') => request(`/users?projectId=${encodeURIComponent(projectId)}`),
@@ -60,6 +71,10 @@ export const apiService = {
   registerTeamTopic: (topicId, data) => request(`/topics/${encodeURIComponent(topicId)}/register-team`, {
     method: 'POST',
     body: JSON.stringify(data)
+  }),
+  addMembersToTopic: (topicId, userIds) => request(`/topics/${encodeURIComponent(topicId)}/add-members`, {
+    method: 'POST',
+    body: JSON.stringify({ userIds })
   }),
   resetTopicRegistration: (topicId) => request(`/topics/${encodeURIComponent(topicId)}/reset`, {
     method: 'POST'
@@ -118,14 +133,16 @@ export const apiService = {
   getNotifications: (userId) => request(`/notifications?userId=${encodeURIComponent(userId)}`),
 
   // GitHub Dashboard Integration APIs
-  getGithubDashboard: (projectId = 'da-dacs-01') => request(`/github/dashboard?projectId=${encodeURIComponent(projectId)}`),
+  getGithubDashboard: (projectId = 'da-dacs-01', autoSync = false) =>
+    request(`/github/dashboard?projectId=${encodeURIComponent(projectId)}&autoSync=${autoSync ? '1' : '0'}`),
   connectGithub: (data) => request('/github/connect', {
     method: 'POST',
     body: JSON.stringify(data)
   }),
-  syncGithub: (projectId = 'da-dacs-01') => request(`/github/sync?projectId=${encodeURIComponent(projectId)}`, {
-    method: 'POST'
-  }),
+  syncGithub: (projectId = 'da-dacs-01', force = false) =>
+    request(`/github/sync?projectId=${encodeURIComponent(projectId)}&force=${force ? '1' : '0'}`, {
+      method: 'POST'
+    }),
   saveGithubMapping: (projectId, mapping) => request('/github/mapping', {
     method: 'POST',
     body: JSON.stringify({ projectId, mapping })

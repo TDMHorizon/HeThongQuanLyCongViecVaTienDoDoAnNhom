@@ -22,6 +22,7 @@ export function ProjectProvider({ children }) {
   const [activeProjectId, setActiveProjectId] = useState('da-dacs-01');
   const [classes, setClasses] = useState([]);
   const [activeClassId, setActiveClassId] = useState('21DTHC5');
+  const [classroomViewMode, setClassroomViewMode] = useState('classes'); // 'classes' | 'detail'
   const [project, setProject] = useState(null);
   const [topics, setTopics] = useState([]);
   const [users, setUsers] = useState([]);
@@ -44,10 +45,11 @@ export function ProjectProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
-  // Đăng nhập: lưu phiên làm việc và điều hướng về Cổng Môn học
+  // Đăng nhập: lưu phiên làm việc và điều hướng về màn hình chọn các ô lớp
   const login = useCallback((user) => {
     setAuthUser(user);
     setCurrentUserId(user.ma_nguoi_dung);
+    setClassroomViewMode('classes');
     setActiveTab('classroom');
     setIsLoginModalOpen(false);
     try {
@@ -62,6 +64,7 @@ export function ProjectProvider({ children }) {
     setAuthUser(null);
     setCurrentUserId(null);
     setScopeFilter('all');
+    setClassroomViewMode('classes');
     setActiveTab('classroom');
     try {
       localStorage.removeItem('dacs_auth_user');
@@ -133,24 +136,77 @@ export function ProjectProvider({ children }) {
   const handleCreateClass = useCallback(async (classData) => {
     const res = await apiService.createClass(classData);
     const updated = await apiService.getClasses().catch(() => []);
-    setClasses(updated);
+    if (updated && updated.length > 0) {
+      setClasses(updated);
+    }
     if (res?.ma_lop) {
       setActiveClassId(res.ma_lop);
     }
     return res;
   }, []);
 
+  // Action: Cập nhật thông tin hoặc số buổi đã học của Lớp
+  const handleUpdateClass = useCallback(async (maLop, classData) => {
+    const updatedClass = await apiService.updateClass(maLop, classData);
+    setClasses(prev => prev.map(c => c.ma_lop === updatedClass.ma_lop ? updatedClass : c));
+    return updatedClass;
+  }, []);
+
+  // Action: Xóa Lớp học phần phụ trợ
+  const handleDeleteClass = useCallback(async (maLop) => {
+    await apiService.deleteClass(maLop);
+    const updated = await apiService.getClasses().catch(() => []);
+    setClasses(updated);
+    if (activeClassId === maLop) {
+      setActiveClassId(updated[0]?.ma_lop || '21DTHC5');
+      setClassroomViewMode('classes');
+    }
+  }, [activeClassId]);
+
+  // Action: Thêm sinh viên vào lớp học phần
+  const handleAddClassStudent = useCallback(async (maLop, studentData) => {
+    const res = await apiService.addClassStudent(maLop, studentData);
+    const [updatedClasses, updatedUsers] = await Promise.all([
+      apiService.getClasses().catch(() => []),
+      apiService.getUsers(activeProjectId).catch(() => [])
+    ]);
+    if (updatedClasses.length > 0) setClasses(updatedClasses);
+    if (updatedUsers.length > 0) setUsers(updatedUsers);
+    return res;
+  }, [activeProjectId]);
+
+  // Điều hướng 2 tầng trong Cổng Môn học: Chọn ô lớp -> Chi tiết lớp
+  const enterClassDetail = useCallback((maLop) => {
+    if (maLop) setActiveClassId(maLop);
+    setClassroomViewMode('detail');
+    setActiveTab('classroom');
+  }, []);
+
+  const backToClassList = useCallback(() => {
+    setClassroomViewMode('classes');
+    setActiveTab('classroom');
+    apiService.getClasses().then(c => c && c.length > 0 && setClasses(c)).catch(() => {});
+  }, []);
+
   // Điều hướng chuyển tầng: Đi vào Không gian Làm việc (Kanban hoặc GitHub) của 1 nhóm
   const enterWorkspace = useCallback((projectId, targetTab = 'kanban') => {
     setFilterMilestoneId('all');
     setSelectedTaskId(null);
-    if (projectId) setActiveProjectId(projectId);
+    if (projectId) {
+      setActiveProjectId(projectId);
+      const matchedTopic = topics.find(t => t.ma_do_an === projectId);
+      if (matchedTopic?.ma_lop) {
+        setActiveClassId(matchedTopic.ma_lop);
+      }
+    }
     setActiveTab(targetTab);
-  }, []);
+  }, [topics]);
 
-  // Điều hướng chuyển tầng: Quay lại Cổng Môn học & Lớp học phần (GVPTMH / SV)
+  // Điều hướng chuyển tầng: Quay lại Chi tiết Lớp đang mở (hoặc Cổng Môn học)
   const returnToClassroom = useCallback(() => {
+    setClassroomViewMode('detail');
     setActiveTab('classroom');
+    apiService.getClasses().then(c => c && c.length > 0 && setClasses(c)).catch(() => {});
   }, []);
 
   // Update notifications when switching user
@@ -179,25 +235,36 @@ export function ProjectProvider({ children }) {
     return res;
   }, [activeProjectId, loadData]);
 
-  // Action: Sinh viên chọn & nhận đề tài cá nhân (1 người)
-  const handleRegisterSoloTopic = useCallback(async (topicId, userId) => {
+  // Action: Sinh viên (hoặc GV xếp hộ) chọn & nhận đề tài cá nhân (1 người)
+  const handleRegisterSoloTopic = useCallback(async (topicId, userId, options = {}) => {
     const res = await apiService.registerSoloTopic(topicId, userId);
     setFilterMilestoneId('all');
     setActiveProjectId(topicId);
-    setActiveTab('kanban');
+    if (!options.stayInClassroom) {
+      setActiveTab('kanban');
+    }
     await loadData(topicId);
     return res;
   }, [loadData]);
 
-  // Action: Sinh viên tạo nhóm (tên nhóm, nhóm trưởng, thành viên) & đăng ký đề tài nhóm
-  const handleRegisterTeamTopic = useCallback(async (topicId, teamData) => {
+  // Action: Sinh viên (hoặc GV xếp hộ) tạo nhóm & đăng ký đề tài nhóm
+  const handleRegisterTeamTopic = useCallback(async (topicId, teamData, options = {}) => {
     const res = await apiService.registerTeamTopic(topicId, teamData);
     setFilterMilestoneId('all');
     setActiveProjectId(topicId);
-    setActiveTab('kanban');
+    if (!options.stayInClassroom) {
+      setActiveTab('kanban');
+    }
     await loadData(topicId);
     return res;
   }, [loadData]);
+
+  // Action: Giảng viên thêm sinh viên chưa có nhóm vào nhóm đang thực hiện còn chỗ
+  const handleAddMembersToTopic = useCallback(async (topicId, userIds) => {
+    const res = await apiService.addMembersToTopic(topicId, userIds);
+    await loadData(activeProjectId);
+    return res;
+  }, [activeProjectId, loadData]);
 
   // Action: Đặt lại đề tài về trạng thái trống chưa đăng ký (hỗ trợ demo nhiều lần)
   const handleResetTopicRegistration = useCallback(async (topicId) => {
@@ -400,6 +467,10 @@ export function ProjectProvider({ children }) {
     classes,
     activeClassId,
     setActiveClassId,
+    classroomViewMode,
+    setClassroomViewMode,
+    enterClassDetail,
+    backToClassList,
     activeProjectId,
     project,
     topics,
@@ -436,6 +507,9 @@ export function ProjectProvider({ children }) {
     enterWorkspace,
     returnToClassroom,
     createClass: handleCreateClass,
+    updateClass: handleUpdateClass,
+    deleteClass: handleDeleteClass,
+    addClassStudent: handleAddClassStudent,
     setFilterMilestoneId,
     setScopeFilter,
     setSelectedTaskId,
@@ -449,6 +523,7 @@ export function ProjectProvider({ children }) {
     deleteTopic: handleDeleteTopic,
     registerSoloTopic: handleRegisterSoloTopic,
     registerTeamTopic: handleRegisterTeamTopic,
+    addMembersToTopic: handleAddMembersToTopic,
     resetTopicRegistration: handleResetTopicRegistration,
     selfRateTask,
     createTask: handleCreateTask,
